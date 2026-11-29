@@ -927,6 +927,16 @@ function executeEmbeddedQuery(text, params = []) {
   }
 
   if (qLower.startsWith("update social_posts set")) {
+    if (params.length === 2 && qLower.includes("set payload = $1")) {
+      const targetId = Number(params[1]);
+      store.social_posts = store.social_posts.map((sp) =>
+        Number(sp.id) === targetId
+          ? { ...sp, payload: params[0], updated_at: now }
+          : sp,
+      );
+      saveEmbeddedStore();
+      return { rows: [], rowCount: 1 };
+    }
     const targetId = Number(params[4]);
     store.social_posts = store.social_posts.map((sp) =>
       Number(sp.id) === targetId

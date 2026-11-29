@@ -1085,11 +1085,17 @@ router.get('/reels/:filename', async (req, res) => {
         if (!isMp4) {
             res.setHeader('Content-Type', 'image/jpeg');
             res.setHeader('Content-Length', stat.size);
+            if (req.method === 'HEAD') return res.status(200).end();
             return fs.createReadStream(filePath).pipe(res);
         }
 
         res.setHeader('Content-Type', 'video/mp4');
         res.setHeader('Accept-Ranges', 'bytes');
+
+        if (req.method === 'HEAD') {
+            res.setHeader('Content-Length', stat.size);
+            return res.status(200).end();
+        }
 
         const range = req.headers.range;
         if (range) {

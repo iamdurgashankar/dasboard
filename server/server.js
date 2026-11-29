@@ -321,6 +321,7 @@ app.use((req, res, next) => {
   if (p.startsWith("/api/blog/update")) return blogMutateLimiter(req, res, next);
   if (p.startsWith("/api/blog/delete")) return blogMutateLimiter(req, res, next);
   if (p.startsWith("/api/blog/sync")) return blogMutateLimiter(req, res, next);
+  if (p.startsWith("/api/public/reels/")) return next();
   if (p.startsWith("/api/")) return apiBurstLimiter(req, res, next);
   return next();
 });

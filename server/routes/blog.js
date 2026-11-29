@@ -93,7 +93,7 @@ function verifyOAuthState(token) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const DEFAULT_AUTOMATION_CONFIG = {
-  enabled: false,
+  enabled: true,
   intervalMinutes: 360,
   autoPublish: true,
   maxPerRun: 10,
@@ -141,6 +141,8 @@ const DEFAULT_SOCIAL_CONFIG = {
   instagramCooldownUntil: null,
   lastFacebookPublishedAt: null,
   lastInstagramPublishedAt: null,
+  lastFacebookKind: "image",
+  lastInstagramKind: "image",
   lastSyncAt: null,
   lastSyncedCount: 0,
   lastDispatchError: null,
@@ -750,7 +752,7 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
   );
   const publishLockKey = `social_dispatch:${socialPost.platform}:${dedupeSlug}`;
 
-  const gotPublishLock = await acquireDistributedLock(publishLockKey, 90 * 1000);
+  const gotPublishLock = await acquireDistributedLock(publishLockKey, 180 * 1000);
   if (!gotPublishLock) {
     results.error = "This post is already being published right now — duplicate dispatch skipped.";
     return results;
@@ -908,7 +910,43 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
         fbReelErr = e.message;
       }
 
-      // Fallback: Upload 9:16 vertical MP4 via /{pageId}/videos multipart API (auto-classified as Reel by Facebook)
+      // Fallback 1 (Production HTTPS): Hosted video URL via graph-video /{pageId}/videos
+      const fbPublicBase = String(
+        process.env.DASHBOARD_PUBLIC_URL || "https://dashboard.devinquire.com"
+      ).replace(/\/$/, "");
+      const fbPublicVideoUrl =
+        socialPost.videoUrl && /^https:\/\//i.test(socialPost.videoUrl)
+          ? socialPost.videoUrl.split("?")[0]
+          : `${fbPublicBase}/api/public/reels/${reelAsset.mp4Filename}`;
+
+      if (!fbReelId && /^https:\/\//i.test(fbPublicVideoUrl) && !fbPublicVideoUrl.includes("localhost")) {
+        try {
+          const hostedFbRes = await fetch(
+            `https://graph-video.facebook.com/v21.0/${pageId}/videos`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                file_url: fbPublicVideoUrl,
+                description: socialPost.caption,
+                published: true,
+                access_token: socialCfg.facebookAccessToken,
+              }),
+              signal: AbortSignal.timeout(45000),
+            }
+          );
+          const hostedFbJson = await hostedFbRes.json().catch(() => ({}));
+          if (hostedFbRes.ok && hostedFbJson.id) {
+            fbReelId = hostedFbJson.id;
+          } else if (hostedFbJson?.error?.message) {
+            fbReelErr = hostedFbJson.error.message;
+          }
+        } catch (e) {
+          fbReelErr = e.message;
+        }
+      }
+
+      // Fallback 2: Upload 9:16 vertical MP4 via /{pageId}/videos multipart API
       if (!fbReelId) {
         const form = new FormData();
         form.append("access_token", socialCfg.facebookAccessToken);
@@ -956,81 +994,86 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
       ).replace(/\/$/, "");
       const publicVideoUrl =
         socialPost.videoUrl && /^https:\/\//i.test(socialPost.videoUrl)
-          ? socialPost.videoUrl
+          ? socialPost.videoUrl.split("?")[0]
           : `${publicBase}/api/public/reels/${reelAsset.mp4Filename}`;
+      const isHostedHttpsReady =
+        /^https:\/\//i.test(publicVideoUrl) && !publicVideoUrl.includes("localhost");
 
       let creationId = null;
       let igInitErr = null;
 
-      // Primary: Instagram Reels Resumable Direct Binary Upload (works from both localhost & production!)
-      try {
-        const resumableInit = await fetch(`${igBase}/media`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            media_type: "REELS",
-            upload_type: "resumable",
-            caption: socialPost.caption,
-            share_to_feed: true,
-            access_token: socialCfg.instagramAccessToken,
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
-        const resumableJson = await resumableInit.json().catch(() => ({}));
-        if (resumableInit.ok && resumableJson.id && resumableJson.uri) {
-          const upRes = await fetch(resumableJson.uri, {
+      // On production HTTPS, standard video_url container creation is universally supported by all IG Business tokens
+      if (isHostedHttpsReady) {
+        try {
+          const urlContainerRes = await fetch(`${igBase}/media`, {
             method: "POST",
-            headers: {
-              Authorization: `OAuth ${socialCfg.instagramAccessToken}`,
-              offset: "0",
-              file_size: String(reelAsset.buffer.length),
-              "Content-Type": "application/octet-stream",
-            },
-            body: reelAsset.buffer,
-            signal: AbortSignal.timeout(45000),
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              media_type: "REELS",
+              video_url: publicVideoUrl,
+              caption: socialPost.caption,
+              share_to_feed: true,
+              access_token: socialCfg.instagramAccessToken,
+            }),
+            signal: AbortSignal.timeout(20000),
           });
-          const upJson = await upRes.json().catch(() => ({}));
-          if (upRes.ok && upJson.success !== false) {
-            creationId = resumableJson.id;
+          const urlContainerJson = await urlContainerRes.json().catch(() => ({}));
+          if (urlContainerRes.ok && urlContainerJson.id) {
+            creationId = urlContainerJson.id;
           } else {
-            igInitErr = upJson?.error?.message || upJson?.debug_info?.message;
+            igInitErr = urlContainerJson?.error?.message;
           }
-        } else {
-          igInitErr = resumableJson?.error?.message;
+        } catch (e) {
+          igInitErr = e.message;
         }
-      } catch (e) {
-        igInitErr = e.message;
       }
 
-      // Fallback: Hosted HTTPS video_url container creation
+      // Resumable Direct Binary Upload (Primary on localhost, Fallback on production)
       if (!creationId) {
-        const urlContainerRes = await fetch(`${igBase}/media`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            media_type: "REELS",
-            video_url: publicVideoUrl,
-            caption: socialPost.caption,
-            share_to_feed: true,
-            access_token: socialCfg.instagramAccessToken,
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
-        const urlContainerJson = await urlContainerRes.json().catch(() => ({}));
-        if (urlContainerRes.ok && urlContainerJson.id) {
-          creationId = urlContainerJson.id;
-        } else {
-          igInitErr =
-            urlContainerJson?.error?.message ||
-            igInitErr ||
-            `Instagram Reels Media API HTTP ${urlContainerRes.status}`;
+        try {
+          const resumableInit = await fetch(`${igBase}/media`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              media_type: "REELS",
+              upload_type: "resumable",
+              caption: socialPost.caption,
+              share_to_feed: true,
+              access_token: socialCfg.instagramAccessToken,
+            }),
+            signal: AbortSignal.timeout(15000),
+          });
+          const resumableJson = await resumableInit.json().catch(() => ({}));
+          if (resumableInit.ok && resumableJson.id && resumableJson.uri) {
+            const upRes = await fetch(resumableJson.uri, {
+              method: "POST",
+              headers: {
+                Authorization: `OAuth ${socialCfg.instagramAccessToken}`,
+                offset: "0",
+                file_size: String(reelAsset.buffer.length),
+                "Content-Type": "application/octet-stream",
+              },
+              body: reelAsset.buffer,
+              signal: AbortSignal.timeout(45000),
+            });
+            const upJson = await upRes.json().catch(() => ({}));
+            if (upRes.ok && upJson.success !== false) {
+              creationId = resumableJson.id;
+            } else {
+              igInitErr = upJson?.error?.message || upJson?.debug_info?.message || igInitErr;
+            }
+          } else {
+            igInitErr = resumableJson?.error?.message || igInitErr;
+          }
+        } catch (e) {
+          igInitErr = e.message || igInitErr;
         }
       }
 
       if (creationId) {
         let containerFailed = null;
-        // Poll Instagram video processing status (Reels transcode takes ~10-40s)
-        for (let attempt = 0; attempt < 16; attempt++) {
+        // Poll Instagram video processing status up to 90s (Reels transcode takes ~12-50s)
+        for (let attempt = 0; attempt < 30; attempt++) {
           await sleep(3000);
           try {
             const stRes = await fetch(
@@ -1059,7 +1102,7 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
         if (containerFailed) {
           results.error = containerFailed;
         } else {
-          const pubRes = await fetch(`${igBase}/media_publish`, {
+          let pubRes = await fetch(`${igBase}/media_publish`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -1068,7 +1111,20 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
             }),
             signal: AbortSignal.timeout(15000),
           });
-          const pubJson = await pubRes.json().catch(() => ({}));
+          let pubJson = await pubRes.json().catch(() => ({}));
+          if (!pubRes.ok && pubJson?.error?.code === 9007) {
+            await sleep(5000);
+            pubRes = await fetch(`${igBase}/media_publish`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                creation_id: creationId,
+                access_token: socialCfg.instagramAccessToken,
+              }),
+              signal: AbortSignal.timeout(15000),
+            });
+            pubJson = await pubRes.json().catch(() => ({}));
+          }
           if (pubRes.ok && pubJson.id) {
             results.dispatched = true;
             results.deliveryChannel = "meta_graph_api";
@@ -1329,9 +1385,11 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
   }
 
   // Record pacing timestamp on Meta success, or trigger 60m anti-spam cooldown if Meta rate-limited
+  const lastKindField = isIgPlatform ? "lastInstagramKind" : "lastFacebookKind";
   if (results.dispatched && results.deliveryChannel.includes("meta_graph_api") && !results.alreadyPublished) {
     await saveSocialConfig({
       [lastPubField]: results.publishedAt,
+      [lastKindField]: isReel ? "reel" : "image",
       [cooldownField]: null,
       lastDispatchError: null,
     }).catch(() => {});
@@ -1393,8 +1451,19 @@ async function upsertSocialPostForBlog(blog, platform, options = {}) {
       Boolean(existingParsed?.customEdited && !options.forceOverwrite),
   });
 
-  // Pre-render the 9:16 MP4 Reel + JPG poster when creating/updating a Reel (unless bulk lazy backfill)
-  if (isReelPlatform(platform) && !options.lazyVideo) {
+  const shouldAttemptExternalPublish =
+    !options.skipExternalPublish &&
+    !options.queueOnly &&
+    (options.forcePublish ||
+      (blog.status === "published" && socialCfg.autoPublishOnBlogPublish !== false));
+
+  // Pre-render the 9:16 MP4 Reel synchronously only when publishing immediately or explicitly requested;
+  // otherwise render asynchronously in the background worker so HTTP requests stay fast
+  if (
+    isReelPlatform(platform) &&
+    !options.lazyVideo &&
+    (shouldAttemptExternalPublish || options.eagerVideo)
+  ) {
     try {
       const rendered = await generateBlogReelVideo(blog, {
         handle: socialCfg.instagramHandle || "@devinquire",
@@ -1408,12 +1477,6 @@ async function upsertSocialPostForBlog(blog, platform, options = {}) {
       console.warn("[REEL-GEN] Pre-render warning:", reelErr.message);
     }
   }
-
-  const shouldAttemptExternalPublish =
-    !options.skipExternalPublish &&
-    !options.queueOnly &&
-    (options.forcePublish ||
-      (blog.status === "published" && socialCfg.autoPublishOnBlogPublish !== false));
 
   let nextStatus =
     existingParsed?.status === "published"
@@ -1557,14 +1620,10 @@ async function syncBlogToSocialChannels(blog, socialOptions = {}) {
     queueOnly: Boolean(socialOptions.queueOnly),
   };
 
-  // Pre-render the shared 9:16 MP4 once if either IG Reel or FB Reel is enabled & not lazy
+  // Kick off non-blocking background MP4 rendering when Reels are enabled
   if ((doInstagramReel || doFacebookReel) && !sharedOpts.lazyVideo) {
-    await generateBlogReelVideo(blog, {
-      handle: socialCfg.instagramHandle || "@devinquire",
-      imageUrl: sharedOpts.imageUrl,
-      forceRegenerate: Boolean(socialOptions.forceRegenerateVideo),
-    }).catch((err) => {
-      console.warn("[REEL-GEN] Shared render warning:", err.message);
+    setImmediate(() => {
+      triggerBackgroundReelWorker();
     });
   }
 
@@ -1867,6 +1926,12 @@ async function runDailyDevAutomation({
     ).catch(() => {});
   }
 
+  // Ensure any existing published blogs also have their IG & FB Reels populated and queued
+  if (shouldSyncSocial) {
+    await autoBackfillAndQueueReels().catch(() => {});
+    triggerBackgroundReelWorker();
+  }
+
   return {
     importedCount: importedPosts.length,
     skippedCount,
@@ -1981,8 +2046,177 @@ async function healRateLimitedSocialPosts() {
   return healedCount;
 }
 
+async function autoBackfillAndQueueReels() {
+  const gotLock = await acquireDistributedLock("auto_backfill_reels", 90 * 1000);
+  if (!gotLock) return 0;
+
+  try {
+    await ensureSocialPostsTable();
+    const socialCfg = await loadSocialConfig();
+    const mode = String(socialCfg.socialPublishFormat || "images_and_reels").toLowerCase();
+    if (mode !== "images_and_reels" && mode !== "reels_only") return 0;
+
+    const wantIgReels = socialCfg.autoPopulateInstagramReels !== false;
+    const wantFbReels = socialCfg.autoPopulateFacebookReels !== false;
+    if (!wantIgReels && !wantFbReels) return 0;
+
+    const blogsRes = await db.query(
+      `SELECT b.*, COALESCE(b.author_name, u.name, 'DevInquire Editorial') as author_name
+       FROM blog_posts b
+       LEFT JOIN users u ON b.author_id = u.id
+       ORDER BY b.id DESC`
+    );
+    const blogs = blogsRes.rows || [];
+    if (blogs.length === 0) return 0;
+
+    const existingSocRes = await db.query(
+      "SELECT id, blog_id, platform, status FROM social_posts"
+    );
+    const existingRows = existingSocRes.rows || [];
+    const existingKeys = new Set(
+      existingRows
+        .filter((r) => r.blog_id !== null && r.blog_id !== undefined)
+        .map((r) => `${r.platform}:${r.blog_id}`)
+    );
+
+    let queuedIgReelsCount = existingRows.filter(
+      (r) => r.platform === "instagram_reel" && r.status === "queued"
+    ).length;
+    let queuedFbReelsCount = existingRows.filter(
+      (r) => r.platform === "facebook_reel" && r.status === "queued"
+    ).length;
+
+    const autoPubEnabled = socialCfg.autoPublishOnBlogPublish !== false;
+    let createdCount = 0;
+
+    for (const blog of blogs) {
+      let parsedTags = blog.tags;
+      if (typeof parsedTags === "string") {
+        try {
+          parsedTags = JSON.parse(parsedTags);
+        } catch {
+          parsedTags = [];
+        }
+      }
+      const cleanBlog = {
+        ...blog,
+        tags: Array.isArray(parsedTags) ? parsedTags : [],
+      };
+      const isPubBlog =
+        String(blog.status || "").toLowerCase() === "published" ||
+        String(blog.status || "").toLowerCase() === "synced";
+
+      if (wantIgReels && !existingKeys.has(`instagram_reel:${blog.id}`)) {
+        const shouldAutoQueue = autoPubEnabled && isPubBlog && queuedIgReelsCount < 5;
+        await upsertSocialPostForBlog(cleanBlog, "instagram_reel", {
+          lazyVideo: true,
+          queueOnly: shouldAutoQueue,
+          skipExternalPublish: !shouldAutoQueue,
+        });
+        if (shouldAutoQueue) queuedIgReelsCount += 1;
+        createdCount += 1;
+      }
+
+      if (wantFbReels && !existingKeys.has(`facebook_reel:${blog.id}`)) {
+        const shouldAutoQueue = autoPubEnabled && isPubBlog && queuedFbReelsCount < 5;
+        await upsertSocialPostForBlog(cleanBlog, "facebook_reel", {
+          lazyVideo: true,
+          queueOnly: shouldAutoQueue,
+          skipExternalPublish: !shouldAutoQueue,
+        });
+        if (shouldAutoQueue) queuedFbReelsCount += 1;
+        createdCount += 1;
+      }
+    }
+
+    return createdCount;
+  } catch (err) {
+    console.warn("[REEL-BACKFILL] Warning:", err.message);
+    return 0;
+  } finally {
+    await releaseDistributedLock("auto_backfill_reels");
+  }
+}
+
+let isReelRenderWorkerRunning = false;
+
+async function processBackgroundReelRenders() {
+  if (isReelRenderWorkerRunning) return;
+  isReelRenderWorkerRunning = true;
+  try {
+    await ensureSocialPostsTable();
+    const socialCfg = await loadSocialConfig();
+    const socRes = await db.query(
+      "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY id DESC LIMIT 40"
+    );
+    const reelRows = (socRes.rows || [])
+      .map((r) => ({ raw: r, parsed: parseSocialRow(r) }))
+      .filter((item) => isReelPlatform(item.parsed.platform));
+
+    // Prioritize 'queued' Reels first so auto-publishing always has pre-rendered MP4 files ready
+    reelRows.sort((a, b) => {
+      const aQ = a.parsed.status === "queued" ? 0 : 1;
+      const bQ = b.parsed.status === "queued" ? 0 : 1;
+      if (aQ !== bQ) return aQ - bQ;
+      return Number(b.raw.id) - Number(a.raw.id);
+    });
+
+    const seenKeys = new Set();
+    let renderedInPass = 0;
+
+    for (const item of reelRows) {
+      if (renderedInPass >= 6) break;
+      const key = item.parsed.blogId || item.parsed.id;
+      if (seenKeys.has(String(key))) continue;
+      seenKeys.add(String(key));
+
+      const fname = item.parsed.videoUrl
+        ? path.basename(item.parsed.videoUrl.split("?")[0])
+        : `blog-${String(key).toLowerCase().replace(/[^a-z0-9-_]/g, "-")}.mp4`;
+      const diskPath = path.join(REELS_DIR, fname);
+      if (fs.existsSync(diskPath) && fs.statSync(diskPath).size > 10000) {
+        continue;
+      }
+
+      let blogRow = null;
+      if (item.parsed.blogId) {
+        const bRes = await db
+          .query("SELECT * FROM blog_posts WHERE id = $1 LIMIT 1", [item.parsed.blogId])
+          .catch(() => ({ rows: [] }));
+        blogRow = bRes.rows?.[0] || null;
+      }
+
+      try {
+        await generateBlogReelVideo(
+          blogRow || {
+            id: key,
+            title: item.parsed.title,
+            excerpt: item.parsed.excerpt || item.parsed.caption,
+            content: item.parsed.caption,
+            category: item.parsed.category || "Engineering",
+            tags: item.parsed.hashtags || [],
+            featured_image: item.parsed.imageUrl || "",
+          },
+          { handle: socialCfg.instagramHandle || "@devinquire" }
+        );
+        renderedInPass += 1;
+      } catch (err) {
+        console.warn("[REEL-WORKER] Render error for", key, ":", err.message);
+      }
+    }
+  } catch (err) {
+    console.warn("[REEL-WORKER] Loop warning:", err.message);
+  } finally {
+    isReelRenderWorkerRunning = false;
+  }
+}
+
+function triggerBackgroundReelWorker() {
+  processBackgroundReelRenders().catch(() => {});
+}
+
 async function processSocialDripQueue() {
-  const gotLock = await acquireDistributedLock("social_drip_queue", 90 * 1000);
+  const gotLock = await acquireDistributedLock("social_drip_queue", 4 * 60 * 1000);
   if (!gotLock) return;
 
   try {
@@ -2000,6 +2234,7 @@ async function processSocialDripQueue() {
 
       const cooldownField = plt === "instagram" ? "instagramCooldownUntil" : "facebookCooldownUntil";
       const lastPubField = plt === "instagram" ? "lastInstagramPublishedAt" : "lastFacebookPublishedAt";
+      const lastKindField = plt === "instagram" ? "lastInstagramKind" : "lastFacebookKind";
 
       const cooldownMs = socialCfg[cooldownField]
         ? new Date(socialCfg[cooldownField]).getTime()
@@ -2011,17 +2246,24 @@ async function processSocialDripQueue() {
         : 0;
       if (lastPubMs && Date.now() - lastPubMs < minGapMins * 60 * 1000) continue;
 
+      // Order newest first so fresh articles & Reels publish promptly, and alternate Image <-> Reel
       const allSocRes = await db.query(
-        "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY id ASC"
+        "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY id DESC"
       );
-      const nextQueuedRow = (allSocRes.rows || []).find(
+      const candidates = (allSocRes.rows || []).filter(
         (r) =>
           r.status === "queued" &&
           (plt === "instagram"
             ? isInstagramFamily(r.platform)
             : isFacebookFamily(r.platform))
       );
-      if (!nextQueuedRow) continue;
+      if (candidates.length === 0) continue;
+
+      const preferReel = socialCfg[lastKindField] !== "reel";
+      const preferredCandidate = candidates.find((r) =>
+        preferReel ? isReelPlatform(r.platform) : !isReelPlatform(r.platform)
+      );
+      const nextQueuedRow = preferredCandidate || candidates[0];
 
       const parsed = parseSocialRow(nextQueuedRow);
       const dispatched = await dispatchToExternalSocial(parsed, socialCfg, {
@@ -2039,6 +2281,7 @@ async function processSocialDripQueue() {
           publishedAt: dispatched.publishedAt,
           queuedReason: null,
           lastDispatchError: null,
+          retryCount: 0,
           updatedAt: new Date().toISOString(),
         };
         await db.query(
@@ -2048,6 +2291,32 @@ async function processSocialDripQueue() {
             nextPayload.caption,
             "published",
             JSON.stringify(nextPayload),
+            nextQueuedRow.id,
+          ]
+        );
+      } else if (!dispatched.deferredToQueue) {
+        // Prevent any permanently failing post/image from blocking subsequent Reels in the drip queue
+        const attempts = Number(parsed.retryCount || 0) + 1;
+        const moveOutOfQueue = attempts >= 2 || Boolean(dispatched.notConfigured);
+        const nextStatus = moveOutOfQueue ? "draft" : "queued";
+        const failPayload = {
+          ...parsed,
+          status: nextStatus,
+          retryCount: attempts,
+          queuedReason: moveOutOfQueue
+            ? null
+            : `Retrying automatically on next drip cycle (attempt ${attempts}/2).`,
+          lastDispatchError:
+            dispatched.error || "Automated Meta publish failed — moved to Drafts.",
+          updatedAt: new Date().toISOString(),
+        };
+        await db.query(
+          "UPDATE social_posts SET title = $1, caption = $2, status = $3, payload = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
+          [
+            failPayload.title,
+            failPayload.caption,
+            nextStatus,
+            JSON.stringify(failPayload),
             nextQueuedRow.id,
           ]
         );
@@ -2061,12 +2330,24 @@ async function processSocialDripQueue() {
 }
 
 let dripQueueTimer = null;
+let reelWorkerTimer = null;
 
 function startDripQueueScheduler() {
   if (dripQueueTimer) clearInterval(dripQueueTimer);
+  if (reelWorkerTimer) clearInterval(reelWorkerTimer);
+
+  // Run background MP4 pre-renderer every 45s and drip publisher every 90s
+  reelWorkerTimer = setInterval(() => {
+    triggerBackgroundReelWorker();
+  }, 45 * 1000);
+
   dripQueueTimer = setInterval(() => {
     processSocialDripQueue().catch(() => {});
-  }, 2 * 60 * 1000);
+  }, 90 * 1000);
+
+  setTimeout(() => {
+    processSocialDripQueue().catch(() => {});
+  }, 12 * 1000);
 }
 
 setTimeout(async () => {
@@ -2085,6 +2366,11 @@ setTimeout(async () => {
         await releaseDistributedLock("startup_deduplicate");
       }
     }
+    const backfilledReels = await autoBackfillAndQueueReels();
+    if (backfilledReels > 0) {
+      console.log(`[REEL-BACKFILL] Auto-populated ${backfilledReels} IG & FB Reels from existing blogs.`);
+    }
+    triggerBackgroundReelWorker();
     startDripQueueScheduler();
     await scheduleAutomationTimer();
   } catch {
@@ -2996,14 +3282,19 @@ router.post(socialPopulateAllPaths, requireMutatingAuth, async (req, res) => {
     forceOverwrite = false,
     includeReels = true,
     reelsOnly = false,
+    autoQueuePublish = true,
   } = req.body || {};
   try {
     await ensureSocialPostsTable();
+    const socialCfg = await loadSocialConfig();
+    const shouldQueueNewReels =
+      autoQueuePublish !== false && socialCfg.autoPublishOnBlogPublish !== false;
+
     const blogsRes = await db.query(
       `SELECT b.*, COALESCE(b.author_name, u.name, 'DevInquire Editorial') as author_name
        FROM blog_posts b
        LEFT JOIN users u ON b.author_id = u.id
-       ORDER BY b.created_at DESC`
+       ORDER BY b.id DESC`
     );
     const blogs = blogsRes.rows || [];
     let totalSynced = 0;
@@ -3018,7 +3309,12 @@ router.post(socialPopulateAllPaths, requireMutatingAuth, async (req, res) => {
           parsedTags = [];
         }
       }
-      // Eagerly render MP4 for the 3 newest blogs; older backfill reels auto-render on first play/publish
+      const isPub =
+        String(blog.status || "").toLowerCase() === "published" ||
+        String(blog.status || "").toLowerCase() === "synced";
+      const queueThisBlog = shouldQueueNewReels && isPub && idx < 5;
+
+      // Render MP4s asynchronously in the background worker so HTTP response returns in <1s
       const synced = await syncBlogToSocialChannels(
         {
           ...blog,
@@ -3029,33 +3325,34 @@ router.post(socialPopulateAllPaths, requireMutatingAuth, async (req, res) => {
           enableFacebook: !reelsOnly,
           enableInstagramReel: Boolean(includeReels || reelsOnly),
           enableFacebookReel: Boolean(includeReels || reelsOnly),
-          lazyVideo: idx >= 3,
+          lazyVideo: true,
           forceOverwrite: Boolean(forceOverwrite),
-          skipExternalPublish: true,
+          queueOnly: queueThisBlog,
+          skipExternalPublish: !queueThisBlog,
         }
       );
       totalSynced += synced.length;
     }
 
-    const socialCfg = {
-      ...DEFAULT_SOCIAL_CONFIG,
-      ...(db.getSettings("social_config") || {}),
-    };
-    db.updateSettings("social_config", {
-      ...socialCfg,
+    await saveSocialConfig({
       lastSyncAt: new Date().toISOString(),
       lastSyncedCount: totalSynced,
     });
+
+    triggerBackgroundReelWorker();
+    setTimeout(() => {
+      processSocialDripQueue().catch(() => {});
+    }, 3000);
 
     return sendJsonResponse(
       res,
       "success",
       blogs.length > 0
-        ? `Populated ${totalSynced} Instagram & Facebook ${
+        ? `Generated & queued ${totalSynced} Instagram & Facebook ${
             reelsOnly ? "short video Reel" : "post & Reel"
           }${totalSynced === 1 ? "" : "s"} from ${blogs.length} blog article${
             blogs.length === 1 ? "" : "s"
-          }.`
+          } for automatic paced publishing!`
         : "No blog articles found yet — create an article or run daily.dev pull to auto-populate all channels.",
       { blogCount: blogs.length, socialCount: totalSynced }
     );
@@ -3072,7 +3369,7 @@ router.post(reelsGeneratePaths, requireMutatingAuth, async (req, res) => {
     socialPostId,
     platforms = ["instagram_reel", "facebook_reel"],
     forceRegenerate = false,
-    publishNow = false,
+    publishNow,
   } = req.body || {};
 
   try {
@@ -3122,8 +3419,14 @@ router.post(reelsGeneratePaths, requireMutatingAuth, async (req, res) => {
         updatedAt: new Date().toISOString(),
       };
       await db.query(
-        "UPDATE social_posts SET payload = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
-        [JSON.stringify(updatedPayload), sRow.id]
+        "UPDATE social_posts SET title = $1, caption = $2, status = $3, payload = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
+        [
+          updatedPayload.title,
+          updatedPayload.caption,
+          updatedPayload.status || "draft",
+          JSON.stringify(updatedPayload),
+          sRow.id,
+        ]
       );
       return sendJsonResponse(res, "success", "9:16 Short Video Reel regenerated!", {
         reels: [updatedPayload],
@@ -3153,24 +3456,42 @@ router.post(reelsGeneratePaths, requireMutatingAuth, async (req, res) => {
       forceRegenerate: Boolean(forceRegenerate),
     });
 
+    const isBlogPublished =
+      String(blog.status || "").toLowerCase() === "published" ||
+      String(blog.status || "").toLowerCase() === "synced";
+    const shouldAutoQueue =
+      publishNow === undefined
+        ? isBlogPublished && socialCfg.autoPublishOnBlogPublish !== false
+        : false;
+    const explicitImmediatePublish = publishNow === true;
+
     const syncedReels = await syncBlogToSocialChannels(blog, {
       enableInstagram: false,
       enableFacebook: false,
       enableInstagramReel: targetSet.has("instagram_reel"),
       enableFacebookReel: targetSet.has("facebook_reel"),
       forceRegenerateVideo: false,
-      forcePublish: Boolean(publishNow),
-      manualPublish: Boolean(publishNow),
-      skipExternalPublish: !publishNow,
+      queueOnly: shouldAutoQueue,
+      forcePublish: explicitImmediatePublish,
+      manualPublish: explicitImmediatePublish,
+      skipExternalPublish: !explicitImmediatePublish && !shouldAutoQueue,
     });
+
+    if (shouldAutoQueue) {
+      setTimeout(() => {
+        processSocialDripQueue().catch(() => {});
+      }, 1500);
+    }
 
     return sendJsonResponse(
       res,
       "success",
-      publishNow
-        ? `Generated 9:16 Reel MP4 & dispatched to ${syncedReels
+      explicitImmediatePublish
+        ? `Generated 9:16 Reel MP4 & published to ${syncedReels
             .map((r) => formatPlatformLabel(r.platform))
             .join(" & ")}!`
+        : shouldAutoQueue
+        ? `Generated 9:16 Short Video Reel (${rendered.durationSec}s MP4) & queued for automatic publishing on Instagram Reels & Facebook Reels!`
         : `Generated 9:16 Short Video Reel (${rendered.durationSec}s MP4) for Instagram Reels & Facebook Reels!`,
       {
         reels: syncedReels,

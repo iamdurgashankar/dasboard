@@ -351,7 +351,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     lastSocialCount?: number;
     lastError: string | null;
   }>({
-    enabled: false,
+    enabled: true,
     intervalMinutes: 360,
     autoPublish: true,
     maxPerRun: 10,
@@ -451,6 +451,21 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     fetchBlogConfig();
     fetchSocialConfig();
     fetchAutomationStatus();
+
+    const syncInterval = window.setInterval(() => {
+      fetchSocialPosts();
+      fetchSocialConfig();
+    }, 15000);
+    const onWinFocus = () => {
+      fetchBlogs();
+      fetchSocialPosts();
+      fetchSocialConfig();
+    };
+    window.addEventListener('focus', onWinFocus);
+    return () => {
+      window.clearInterval(syncInterval);
+      window.removeEventListener('focus', onWinFocus);
+    };
   }, []);
 
   const fetchSocialPosts = async () => {
@@ -592,20 +607,23 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     }
   };
 
-  const handleGenerateReelsForBlog = async (blogId: string, publishNow: boolean = false) => {
+  const handleGenerateReelsForBlog = async (blogId: string, publishNow?: boolean) => {
     setGeneratingReelBlogId(blogId);
     setError(null);
     try {
-      const res = await api.blog.generateReels({
+      const payload: any = {
         blogId,
         platforms: ['instagram_reel', 'facebook_reel'],
         forceRegenerate: true,
-        publishNow,
-      });
+      };
+      if (publishNow !== undefined) {
+        payload.publishNow = publishNow;
+      }
+      const res = await api.blog.generateReels(payload);
       if (res.status === 'success') {
         await fetchSocialPosts();
         showToast(
-          res.message || '9:16 Short Video Reel generated for Instagram Reels & Facebook Reels!'
+          res.message || '9:16 Short Video Reel generated & queued for Instagram Reels & Facebook Reels!'
         );
         setActiveChannel('instagram_reel');
       } else {
@@ -752,8 +770,11 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     const linkedFb = socialPosts.find(
       (sp) => String(sp.blogId) === String(post.id) && sp.platform === 'facebook'
     );
-    setComposerInstagramEnabled(true);
-    setComposerFacebookEnabled(true);
+    const mode = socialConfig.socialPublishFormat || 'images_and_reels';
+    setComposerInstagramEnabled(mode !== 'reels_only');
+    setComposerFacebookEnabled(mode !== 'reels_only');
+    setComposerInstagramReelEnabled(mode === 'images_and_reels' || mode === 'reels_only');
+    setComposerFacebookReelEnabled(mode === 'images_and_reels' || mode === 'reels_only');
     setCustomizeSocialCaptions(Boolean(linkedIg?.customEdited || linkedFb?.customEdited));
     setCustomInstagramCaption(linkedIg?.caption || '');
     setCustomFacebookCaption(linkedFb?.caption || '');
@@ -2781,7 +2802,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => handleGenerateReelsForBlog(blog.id, false)}
+                            onClick={() => handleGenerateReelsForBlog(blog.id)}
                             disabled={generatingReelBlogId === blog.id}
                             className="px-3 py-1.5 apple-secondary-btn rounded-[9px] text-[12px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
                             title="Generate 9:16 Short Video Reel for Instagram & Facebook"
