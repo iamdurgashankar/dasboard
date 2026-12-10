@@ -54,6 +54,13 @@ const DURATION_SEC = 14;
 const TOTAL_FRAMES = FPS * DURATION_SEC; // 336 frames
 
 const activeRenders = new Map();
+let renderQueueTail = Promise.resolve();
+
+function enqueueExclusiveRender(taskFn) {
+  const next = renderQueueTail.then(taskFn, taskFn);
+  renderQueueTail = next.catch(() => {});
+  return next;
+}
 let fontsInitialized = false;
 let resolvedFontFamily = "sans-serif";
 
@@ -733,7 +740,7 @@ export async function generateBlogReelVideo(blog = {}, options = {}) {
     return activeRenders.get(mp4Filename);
   }
 
-  const renderPromise = (async () => {
+  const renderPromise = enqueueExclusiveRender(async () => {
     const { ffmpegBin, createCanvas, loadImage, GlobalFonts } = await getVideoLibs();
     const fontFamily = await ensureFontsReady(GlobalFonts);
     const coverImg = await loadBlogCoverImage(options.imageUrl || blog.featured_image || "", loadImage);
@@ -763,113 +770,158 @@ export async function generateBlogReelVideo(blog = {}, options = {}) {
     const wavPath = path.join(REELS_DIR, `tmp-audio-${safeId}-${Date.now()}.wav`);
     const tmpMp4Path = path.join(REELS_DIR, `tmp-video-${safeId}-${Date.now()}.mp4`);
 
-    fs.writeFileSync(wavPath, generateAmbientTechBeatWav(DURATION_SEC));
+    try {
+      fs.writeFileSync(wavPath, generateAmbientTechBeatWav(DURATION_SEC));
 
-    const canvas = createCanvas(WIDTH, HEIGHT);
-    const ctx = canvas.getContext("2d");
+      const canvas = createCanvas(WIDTH, HEIGHT);
+      const ctx = canvas.getContext("2d");
 
-    await new Promise((resolve, reject) => {
-      const ffArgs = [
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgba",
-        "-s",
-        `${WIDTH}x${HEIGHT}`,
-        "-r",
-        String(FPS),
-        "-i",
-        "pipe:0",
-        "-i",
-        wavPath,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "22",
-        "-pix_fmt",
-        "yuv420p",
-        "-profile:v",
-        "high",
-        "-level",
-        "4.1",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-ar",
-        "44100",
-        "-ac",
-        "2",
-        "-shortest",
-        "-movflags",
-        "+faststart",
-        tmpMp4Path,
-      ];
+      await new Promise((resolve, reject) => {
+        const ffArgs = [
+          "-y",
+          "-threads",
+          "2",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "rgba",
+          "-s",
+          `${WIDTH}x${HEIGHT}`,
+          "-r",
+          String(FPS),
+          "-i",
+          "pipe:0",
+          "-i",
+          wavPath,
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "22",
+          "-pix_fmt",
+          "yuv420p",
+          "-profile:v",
+          "high",
+          "-level",
+          "4.1",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "128k",
+          "-ar",
+          "44100",
+          "-ac",
+          "2",
+          "-shortest",
+          "-movflags",
+          "+faststart",
+          tmpMp4Path,
+        ];
 
-      const proc = spawn(ffmpegBin, ffArgs, {
-        stdio: ["pipe", "ignore", "pipe"],
-      });
+        const proc = spawn(ffmpegBin, ffArgs, {
+          stdio: ["pipe", "ignore", "pipe"],
+        });
 
-      let stderrLog = "";
-      proc.stderr.on("data", (chunk) => {
-        stderrLog += chunk.toString();
-      });
+        let stderrLog = "";
+        let settled = false;
+        let stdinClosed = false;
 
-      proc.on("error", (err) => reject(err));
-      proc.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`ffmpeg exited with code ${code}: ${stderrLog.slice(-400)}`));
-      });
+        const finishOk = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const finishErr = (err) => {
+          if (settled) return;
+          settled = true;
+          stdinClosed = true;
+          try {
+            if (!proc.killed) proc.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          reject(err);
+        };
 
-      let frame = 0;
-      const writeNext = () => {
-        try {
-          while (frame < TOTAL_FRAMES) {
-            renderReelFrame(ctx, frame, meta, coverImg, fontFamily);
-            if (frame === 36) {
-              try {
-                fs.writeFileSync(posterPath, canvas.toBuffer("image/jpeg", 86));
-              } catch {
-                // poster optional
+        proc.stderr.on("data", (chunk) => {
+          if (stderrLog.length < 4000) stderrLog += chunk.toString();
+        });
+
+        // Prevent unhandled EPIPE on stdin from crashing the Node.js server process
+        proc.stdin.on("error", (err) => {
+          stdinClosed = true;
+          if (err && err.code !== "EPIPE" && err.code !== "ERR_STREAM_DESTROYED") {
+            finishErr(err);
+          }
+        });
+        proc.stdin.on("close", () => {
+          stdinClosed = true;
+        });
+
+        proc.on("error", (err) => finishErr(err));
+        proc.on("close", (code) => {
+          stdinClosed = true;
+          if (code === 0) finishOk();
+          else finishErr(new Error(`ffmpeg exited with code ${code}: ${stderrLog.slice(-400)}`));
+        });
+
+        let frame = 0;
+        const writeNext = () => {
+          if (settled || stdinClosed || !proc.stdin || proc.stdin.destroyed) return;
+          try {
+            while (frame < TOTAL_FRAMES) {
+              if (settled || stdinClosed || proc.stdin.destroyed) return;
+              renderReelFrame(ctx, frame, meta, coverImg, fontFamily);
+              if (frame === 36) {
+                try {
+                  fs.writeFileSync(posterPath, canvas.toBuffer("image/jpeg", 86));
+                } catch {
+                  // poster optional
+                }
+              }
+              const rawRgba = canvas.data();
+              frame += 1;
+              if (!proc.stdin.write(rawRgba)) {
+                proc.stdin.once("drain", writeNext);
+                return;
               }
             }
-            const rawRgba = canvas.data();
-            frame += 1;
-            if (!proc.stdin.write(rawRgba)) {
-              proc.stdin.once("drain", writeNext);
-              return;
+            if (!stdinClosed && !proc.stdin.destroyed) {
+              proc.stdin.end();
             }
+          } catch (drawErr) {
+            finishErr(drawErr);
           }
-          proc.stdin.end();
-        } catch (drawErr) {
-          proc.kill("SIGKILL");
-          reject(drawErr);
-        }
+        };
+
+        // Wait one tick so immediate spawn errors (e.g. EAGAIN/ENOENT) fire before writing to stdin
+        setImmediate(writeNext);
+      });
+
+      fs.renameSync(tmpMp4Path, mp4Path);
+
+      return {
+        mp4Filename,
+        posterFilename,
+        mp4Path,
+        posterPath,
+        durationSec: DURATION_SEC,
+        cached: false,
       };
-
-      writeNext();
-    });
-
-    try {
-      if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
-    } catch {
-      // ignore
+    } finally {
+      try {
+        if (fs.existsSync(wavPath)) fs.unlinkSync(wavPath);
+      } catch {
+        // ignore
+      }
+      try {
+        if (fs.existsSync(tmpMp4Path)) fs.unlinkSync(tmpMp4Path);
+      } catch {
+        // ignore
+      }
     }
-
-    fs.renameSync(tmpMp4Path, mp4Path);
-
-    return {
-      mp4Filename,
-      posterFilename,
-      mp4Path,
-      posterPath,
-      durationSec: DURATION_SEC,
-      cached: false,
-    };
-  })();
+  });
 
   activeRenders.set(mp4Filename, renderPromise);
   try {

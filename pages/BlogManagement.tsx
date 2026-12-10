@@ -367,6 +367,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
   // Filters
   const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'queued' | 'draft'>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
+  const [visibleLimit, setVisibleLimit] = useState<number>(24);
   const [searchQuery, setSearchQuery] = useState('');
 
   // Composer / Editor state
@@ -455,7 +456,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     const syncInterval = window.setInterval(() => {
       fetchSocialPosts();
       fetchSocialConfig();
-    }, 15000);
+    }, 45000);
     const onWinFocus = () => {
       fetchBlogs();
       fetchSocialPosts();
@@ -1422,10 +1423,11 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     return { total: stats.total, published: stats.published, queued: 0, drafts: stats.drafts };
   }, [activeChannel, stats]);
 
-  // Reset leftover status/category filters when switching channels so a tab never looks empty when it has items
+  // Reset leftover status/category filters and pagination when switching channels
   useEffect(() => {
     setStatusFilter('all');
     setCategoryFilter('All');
+    setVisibleLimit(24);
   }, [activeChannel]);
 
   const activeCooldownMinsLeft = useMemo(() => {
@@ -2927,8 +2929,9 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
               )}
 
               {filteredSocialPosts.length > 0 ? (
+                <>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                  {filteredSocialPosts.map((post) => {
+                  {filteredSocialPosts.slice(0, visibleLimit).map((post) => {
                     const isIg =
                       post.platform === 'instagram' || post.platform === 'instagram_reel';
                     const isReel =
@@ -3061,7 +3064,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                                 poster={post.posterUrl ? resolveMediaUrl(post.posterUrl) : undefined}
                                 controls
                                 playsInline
-                                preload="metadata"
+                                preload="none"
                                 className="w-full max-w-[240px] aspect-[9/16] rounded-[12px] bg-black shadow-lg object-cover"
                               />
                             </div>
@@ -3186,6 +3189,21 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                     );
                   })}
                 </div>
+                {filteredSocialPosts.length > visibleLimit && (
+                  <div className="flex justify-center pt-4">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLimit((prev) => prev + 24)}
+                      className="px-5 py-2.5 apple-secondary-btn rounded-[12px] text-[13px] font-semibold inline-flex items-center gap-2"
+                    >
+                      <i className="fas fa-chevron-down text-xs text-[var(--apple-blue)]"></i>
+                      <span>
+                        Load More ({filteredSocialPosts.length - visibleLimit} remaining)
+                      </span>
+                    </button>
+                  </div>
+                )}
+                </>
               ) : (
                 <div className="apple-card p-14 text-center">
                   <div className="max-w-md mx-auto space-y-3">

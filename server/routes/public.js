@@ -1024,8 +1024,8 @@ router.get('/reels/:filename', async (req, res) => {
     let filePath = path.join(REELS_DIR, rawName);
 
     try {
-        // Self-heal on demand if MP4/poster was cleared by a container redeploy
-        if (!fs.existsSync(filePath)) {
+        // Self-heal on demand ONLY for MP4 playback (never spawn heavy ffmpeg renders just for poster thumbnails)
+        if (!fs.existsSync(filePath) && isMp4) {
             const key = rawName.replace(/^blog-/i, '').replace(/\.(mp4|jpg)$/i, '');
             let blogRow = null;
             if (/^\d+$/.test(key)) {
@@ -1082,11 +1082,22 @@ router.get('/reels/:filename', async (req, res) => {
             res.setHeader('Content-Disposition', `attachment; filename="${rawName}"`);
         }
 
+        const pipeSafe = (stream) => {
+            stream.on('error', () => {
+                if (!res.headersSent) res.status(500).end();
+                else res.end();
+            });
+            res.on('close', () => {
+                try { stream.destroy(); } catch {}
+            });
+            return stream.pipe(res);
+        };
+
         if (!isMp4) {
             res.setHeader('Content-Type', 'image/jpeg');
             res.setHeader('Content-Length', stat.size);
             if (req.method === 'HEAD') return res.status(200).end();
-            return fs.createReadStream(filePath).pipe(res);
+            return pipeSafe(fs.createReadStream(filePath));
         }
 
         res.setHeader('Content-Type', 'video/mp4');
@@ -1110,11 +1121,11 @@ router.get('/reels/:filename', async (req, res) => {
             res.status(206);
             res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
             res.setHeader('Content-Length', chunkSize);
-            return fs.createReadStream(filePath, { start, end }).pipe(res);
+            return pipeSafe(fs.createReadStream(filePath, { start, end }));
         }
 
         res.setHeader('Content-Length', stat.size);
-        return fs.createReadStream(filePath).pipe(res);
+        return pipeSafe(fs.createReadStream(filePath));
     } catch (err) {
         console.error('Reel Stream Error:', err);
         return res.status(500).json({ status: 'error', message: 'Failed to stream reel video.' });

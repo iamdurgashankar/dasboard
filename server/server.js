@@ -28,6 +28,18 @@ dotenv.config();
 
 const isProd = process.env.NODE_ENV === "production";
 
+// Prevent benign broken-pipe stream errors (e.g. client aborting video seek or child process exit) from crashing the server
+process.on("uncaughtException", (err) => {
+  if (err && (err.code === "EPIPE" || err.code === "ECONNRESET")) {
+    console.warn("[PROCESS] Ignored benign stream error:", err.code, err.message);
+    return;
+  }
+  console.error("[PROCESS] Uncaught exception:", err);
+});
+process.on("unhandledRejection", (reason) => {
+  console.error("[PROCESS] Unhandled promise rejection:", reason);
+});
+
 /* ============================================================
  *  Env validation — warn and provide safe fallbacks in production
  * ============================================================ */

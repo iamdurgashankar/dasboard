@@ -2993,11 +2993,11 @@ router.get(socialListPaths, requireAuth, async (req, res) => {
 
     const result = platform
       ? await db.query(
-          "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts WHERE platform = $1 ORDER BY id DESC",
+          "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts WHERE platform = $1 ORDER BY id DESC LIMIT 120",
           [platform]
         )
       : await db.query(
-          "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY id DESC"
+          "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY id DESC LIMIT 400"
         );
 
     const items = (result.rows || []).map(parseSocialRow);
