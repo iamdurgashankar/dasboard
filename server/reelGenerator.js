@@ -779,8 +779,6 @@ export async function generateBlogReelVideo(blog = {}, options = {}) {
       await new Promise((resolve, reject) => {
         const ffArgs = [
           "-y",
-          "-threads",
-          "2",
           "-f",
           "rawvideo",
           "-pix_fmt",
@@ -795,6 +793,8 @@ export async function generateBlogReelVideo(blog = {}, options = {}) {
           wavPath,
           "-c:v",
           "libx264",
+          "-threads",
+          "2",
           "-preset",
           "veryfast",
           "-crf",
