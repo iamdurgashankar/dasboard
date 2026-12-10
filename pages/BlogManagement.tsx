@@ -474,8 +474,9 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
       if (res.status === 'success' && Array.isArray(res.data)) {
         setSocialPosts(res.data);
       }
-    } catch {
-      // ignore
+    } catch (err: any) {
+      // Keep the last good list instead of wiping channels to 0 on a transient server error
+      console.warn('Failed to load social posts:', err?.message);
     }
   };
 
@@ -982,7 +983,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
         setShowSocialComposerModal(false);
         showToast(
           publishNow
-            ? `Published to ${socialDraft.platforms.map((p) => (p === 'instagram' ? 'Instagram' : 'Facebook')).join(' & ')}.`
+            ? `Published to ${socialDraft.platforms.map((p) => formatChannelName(p)).join(' & ')}.`
             : 'Social post saved.'
         );
       }
@@ -1004,7 +1005,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
         await Promise.all([fetchSocialPosts(), fetchSocialConfig()]);
         showToast(
           res.message ||
-            `${post.platform === 'instagram' ? 'Instagram' : 'Facebook'} post published live!`
+            `${formatChannelName(post.platform)} post published live!`
         );
       }
     } catch (err: any) {
@@ -1421,6 +1422,12 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     return { total: stats.total, published: stats.published, queued: 0, drafts: stats.drafts };
   }, [activeChannel, stats]);
 
+  // Reset leftover status/category filters when switching channels so a tab never looks empty when it has items
+  useEffect(() => {
+    setStatusFilter('all');
+    setCategoryFilter('All');
+  }, [activeChannel]);
+
   const activeCooldownMinsLeft = useMemo(() => {
     const raw =
       activeChannel === 'instagram' || activeChannel === 'instagram_reel'
@@ -1824,11 +1831,13 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
               Instagram Feed
             </p>
             <p className="text-[22px] font-bold text-[var(--apple-text-primary)] mt-0.5">
-              {stats.igTotal}
+              {stats.igTotal + stats.igReelTotal}
             </p>
             <p className="text-[11px] text-[var(--apple-text-secondary)]">
-              {stats.igLive} live{stats.igQueued > 0 ? ` • ${stats.igQueued} queued` : ''} •{' '}
-              {socialConfig.instagramHandle}
+              {stats.igTotal} posts • {stats.igReelTotal} reels
+              {stats.igQueued + stats.igReelQueued > 0
+                ? ` • ${stats.igQueued + stats.igReelQueued} queued`
+                : ''}
             </p>
           </div>
           <div className="w-10 h-10 rounded-[12px] bg-gradient-to-tr from-[#F58529] via-[#DD2A7B] to-[#8134AF] text-white flex items-center justify-center shadow-sm">
@@ -1850,11 +1859,13 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
               Facebook Page
             </p>
             <p className="text-[22px] font-bold text-[var(--apple-text-primary)] mt-0.5">
-              {stats.fbTotal}
+              {stats.fbTotal + stats.fbReelTotal}
             </p>
             <p className="text-[11px] text-[var(--apple-text-secondary)]">
-              {stats.fbLive} live{stats.fbQueued > 0 ? ` • ${stats.fbQueued} queued` : ''} •{' '}
-              {socialConfig.facebookPageName}
+              {stats.fbTotal} posts • {stats.fbReelTotal} reels
+              {stats.fbQueued + stats.fbReelQueued > 0
+                ? ` • ${stats.fbQueued + stats.fbReelQueued} queued`
+                : ''}
             </p>
           </div>
           <div className="w-10 h-10 rounded-[12px] bg-[#1877F2] text-white flex items-center justify-center shadow-sm">
@@ -2675,7 +2686,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                 placeholder={
                   activeChannel === 'blog'
                     ? 'Search articles, categories, tags…'
-                    : `Search ${activeChannel === 'instagram' ? 'Instagram' : 'Facebook'} posts & hashtags…`
+                    : `Search ${formatChannelName(activeChannel)} posts & hashtags…`
                 }
                 className="w-full apple-input h-10 pl-9 pr-4 text-[13px] rounded-[11px]"
               />
@@ -3180,12 +3191,12 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                   <div className="max-w-md mx-auto space-y-3">
                     <div
                       className={`w-12 h-12 rounded-2xl text-white flex items-center justify-center mx-auto ${
-                        activeChannel === 'instagram'
+                        activeChannel === 'instagram' || activeChannel === 'instagram_reel'
                           ? 'bg-gradient-to-tr from-[#F58529] via-[#DD2A7B] to-[#8134AF]'
                           : 'bg-[#1877F2]'
                       }`}
                     >
-                      {activeChannel === 'instagram' ? (
+                      {activeChannel === 'instagram' || activeChannel === 'instagram_reel' ? (
                         <InstagramIcon className="w-6 h-6" />
                       ) : (
                         <FacebookIcon className="w-6 h-6" />

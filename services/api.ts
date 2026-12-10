@@ -728,6 +728,17 @@ export const api = {
 
         // If server returned 404/500/502/503 due to unconfigured DB or missing backend route on live host
         if (response.status >= 500 || response.status === 404) {
+            // Live backend answered with a real JSON error for Editorial/Social APIs: surface it instead of
+            // silently swapping in an empty local fallback (which made Facebook/Reels tabs show 0)
+            const isLiveBackendError =
+                endpoint.startsWith('/blog/') &&
+                result &&
+                typeof result === 'object' &&
+                result.status === 'error' &&
+                !(token && token.startsWith('di-local-'));
+            if (isLiveBackendError) {
+                throw new Error(result.message || 'Editorial Studio server error.');
+            }
             return handleOfflineFallback(endpoint, options);
         }
 

@@ -1157,9 +1157,18 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
       const pageId = encodeURIComponent(socialCfg.facebookPageId);
       let fbSuccessId = null;
       let fbErr = null;
+      let fbFatal = false;
+      const isFatalMetaErr = (errObj) =>
+        Boolean(errObj) &&
+        (isMetaRateLimitError(errObj.message, errObj.code) ||
+          [10, 102, 190, 200, 210].includes(Number(errObj.code)));
 
       // Try photo post first if a valid public HTTPS image URL was provided
-      if (socialPost.imageUrl && /^https:\/\//i.test(socialPost.imageUrl)) {
+      if (
+        socialPost.imageUrl &&
+        /^https:\/\//i.test(socialPost.imageUrl) &&
+        !socialPost.imageUrl.includes("localhost")
+      ) {
         const photoRes = await fetch(
           `https://graph.facebook.com/v21.0/${pageId}/photos`,
           {
@@ -1178,12 +1187,14 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
         if (photoRes.ok && (photoJson.post_id || photoJson.id)) {
           fbSuccessId = photoJson.post_id || photoJson.id;
         } else {
-          fbErr = photoJson?.error?.message;
+          fbErr = photoJson?.error?.message || `Facebook Photos API HTTP ${photoRes.status}`;
+          // Stop immediately on rate-limit / auth / permission errors instead of burning more Meta calls
+          fbFatal = isFatalMetaErr(photoJson?.error);
         }
       }
 
       // Feed post (or fallback if photo URL couldn't be fetched by Meta)
-      if (!fbSuccessId) {
+      if (!fbSuccessId && !fbFatal) {
         const feedEndpoint = `https://graph.facebook.com/v21.0/${pageId}/feed`;
         const feedRes = await fetch(feedEndpoint, {
           method: "POST",
@@ -1198,6 +1209,8 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
         const feedJson = await feedRes.json().catch(() => ({}));
         if (feedRes.ok && feedJson.id) {
           fbSuccessId = feedJson.id;
+        } else if (isFatalMetaErr(feedJson?.error) || !socialPost.articleUrl) {
+          fbErr = feedJson?.error?.message || fbErr || `Facebook Graph API HTTP ${feedRes.status}`;
         } else {
           // Final fallback: post message without link attachment if link scrape failed
           const msgOnlyRes = await fetch(feedEndpoint, {
@@ -1628,36 +1641,41 @@ async function syncBlogToSocialChannels(blog, socialOptions = {}) {
   }
 
   const synced = [];
+  const runChannel = async (plt, opts) => {
+    try {
+      const item = await upsertSocialPostForBlog(blog, plt, opts);
+      synced.push(item);
+    } catch (chErr) {
+      // One failing channel must never block the others (e.g. Facebook after Instagram)
+      console.warn(`[SOCIAL-SYNC] ${plt} upsert failed for blog ${blog.id}:`, chErr.message);
+    }
+  };
   if (doInstagram) {
-    const ig = await upsertSocialPostForBlog(blog, "instagram", {
+    await runChannel("instagram", {
       ...sharedOpts,
       caption: socialOptions.instagramCaption,
     });
-    synced.push(ig);
   }
   if (doFacebook) {
-    const fb = await upsertSocialPostForBlog(blog, "facebook", {
+    await runChannel("facebook", {
       ...sharedOpts,
       caption: socialOptions.facebookCaption,
     });
-    synced.push(fb);
   }
   if (doInstagramReel) {
-    const igReel = await upsertSocialPostForBlog(blog, "instagram_reel", {
+    await runChannel("instagram_reel", {
       ...sharedOpts,
       // When publishing both Image + Reel simultaneously, queue the Reel for 30m anti-spam spacing unless reels_only
       queueOnly: Boolean(socialOptions.queueOnly) || (doInstagram && !sharedOpts.skipExternalPublish && blog.status === "published"),
       caption: socialOptions.instagramReelCaption || socialOptions.instagramCaption,
     });
-    synced.push(igReel);
   }
   if (doFacebookReel) {
-    const fbReel = await upsertSocialPostForBlog(blog, "facebook_reel", {
+    await runChannel("facebook_reel", {
       ...sharedOpts,
       queueOnly: Boolean(socialOptions.queueOnly) || (doFacebook && !sharedOpts.skipExternalPublish && blog.status === "published"),
       caption: socialOptions.facebookReelCaption || socialOptions.facebookCaption,
     });
-    synced.push(fbReel);
   }
 
   if (synced.length > 0) {
@@ -2054,11 +2072,14 @@ async function autoBackfillAndQueueReels() {
     await ensureSocialPostsTable();
     const socialCfg = await loadSocialConfig();
     const mode = String(socialCfg.socialPublishFormat || "images_and_reels").toLowerCase();
-    if (mode !== "images_and_reels" && mode !== "reels_only") return 0;
+    const formatAllowsImages = mode !== "reels_only";
+    const formatAllowsReels = mode === "images_and_reels" || mode === "reels_only";
 
-    const wantIgReels = socialCfg.autoPopulateInstagramReels !== false;
-    const wantFbReels = socialCfg.autoPopulateFacebookReels !== false;
-    if (!wantIgReels && !wantFbReels) return 0;
+    const wantIg = formatAllowsImages && socialCfg.autoPopulateInstagram !== false;
+    const wantFb = formatAllowsImages && socialCfg.autoPopulateFacebook !== false;
+    const wantIgReels = formatAllowsReels && socialCfg.autoPopulateInstagramReels !== false;
+    const wantFbReels = formatAllowsReels && socialCfg.autoPopulateFacebookReels !== false;
+    if (!wantIg && !wantFb && !wantIgReels && !wantFbReels) return 0;
 
     const blogsRes = await db.query(
       `SELECT b.*, COALESCE(b.author_name, u.name, 'DevInquire Editorial') as author_name
@@ -2106,26 +2127,52 @@ async function autoBackfillAndQueueReels() {
         String(blog.status || "").toLowerCase() === "published" ||
         String(blog.status || "").toLowerCase() === "synced";
 
+      if (wantIg && !existingKeys.has(`instagram:${blog.id}`)) {
+        try {
+          await upsertSocialPostForBlog(cleanBlog, "instagram", { skipExternalPublish: true });
+          createdCount += 1;
+        } catch (e) {
+          console.warn("[SOCIAL-BACKFILL] instagram:", blog.id, e.message);
+        }
+      }
+
+      if (wantFb && !existingKeys.has(`facebook:${blog.id}`)) {
+        try {
+          await upsertSocialPostForBlog(cleanBlog, "facebook", { skipExternalPublish: true });
+          createdCount += 1;
+        } catch (e) {
+          console.warn("[SOCIAL-BACKFILL] facebook:", blog.id, e.message);
+        }
+      }
+
       if (wantIgReels && !existingKeys.has(`instagram_reel:${blog.id}`)) {
         const shouldAutoQueue = autoPubEnabled && isPubBlog && queuedIgReelsCount < 5;
-        await upsertSocialPostForBlog(cleanBlog, "instagram_reel", {
-          lazyVideo: true,
-          queueOnly: shouldAutoQueue,
-          skipExternalPublish: !shouldAutoQueue,
-        });
-        if (shouldAutoQueue) queuedIgReelsCount += 1;
-        createdCount += 1;
+        try {
+          await upsertSocialPostForBlog(cleanBlog, "instagram_reel", {
+            lazyVideo: true,
+            queueOnly: shouldAutoQueue,
+            skipExternalPublish: !shouldAutoQueue,
+          });
+          if (shouldAutoQueue) queuedIgReelsCount += 1;
+          createdCount += 1;
+        } catch (e) {
+          console.warn("[SOCIAL-BACKFILL] instagram_reel:", blog.id, e.message);
+        }
       }
 
       if (wantFbReels && !existingKeys.has(`facebook_reel:${blog.id}`)) {
         const shouldAutoQueue = autoPubEnabled && isPubBlog && queuedFbReelsCount < 5;
-        await upsertSocialPostForBlog(cleanBlog, "facebook_reel", {
-          lazyVideo: true,
-          queueOnly: shouldAutoQueue,
-          skipExternalPublish: !shouldAutoQueue,
-        });
-        if (shouldAutoQueue) queuedFbReelsCount += 1;
-        createdCount += 1;
+        try {
+          await upsertSocialPostForBlog(cleanBlog, "facebook_reel", {
+            lazyVideo: true,
+            queueOnly: shouldAutoQueue,
+            skipExternalPublish: !shouldAutoQueue,
+          });
+          if (shouldAutoQueue) queuedFbReelsCount += 1;
+          createdCount += 1;
+        } catch (e) {
+          console.warn("[SOCIAL-BACKFILL] facebook_reel:", blog.id, e.message);
+        }
       }
     }
 
@@ -2583,17 +2630,17 @@ router.post(createPaths, requireMutatingAuth, async (req, res) => {
     const queuedSocial = socialPosts.filter((sp) => sp.status === "queued");
     const socialErrors = socialPosts
       .filter((sp) => sp.lastDispatchError)
-      .map((sp) => `${sp.platform === "instagram" ? "IG" : "FB"}: ${sp.lastDispatchError}`);
+      .map((sp) => `${formatPlatformLabel(sp.platform)}: ${sp.lastDispatchError}`);
 
     const createMsg =
       initialStatus === "published"
         ? liveDispatched.length > 0 && socialErrors.length === 0
           ? `Published to Website Blog + Live on ${liveDispatched
-              .map((s) => (s.platform === "instagram" ? "Instagram" : "Facebook"))
+              .map((s) => formatPlatformLabel(s.platform))
               .join(" & ")}!`
           : queuedSocial.length > 0 && socialErrors.length === 0
           ? `Published to Website Blog + queued for paced auto-publish on ${queuedSocial
-              .map((s) => (s.platform === "instagram" ? "Instagram" : "Facebook"))
+              .map((s) => formatPlatformLabel(s.platform))
               .join(" & ")}.`
           : socialErrors.length > 0
           ? `Blog published live. Social status: ${socialErrors.join(" | ")}`
@@ -2670,7 +2717,7 @@ router.post(syncPaths, requireMutatingAuth, async (req, res) => {
     const queuedSocial = socialSynced.filter((sp) => sp.status === "queued");
     const socialErrors = socialSynced
       .filter((sp) => sp.lastDispatchError)
-      .map((sp) => `${sp.platform === "instagram" ? "IG" : "FB"}: ${sp.lastDispatchError}`);
+      .map((sp) => `${formatPlatformLabel(sp.platform)}: ${sp.lastDispatchError}`);
 
     let syncMsg = syncedOk
       ? "Article published to live website"
@@ -2678,11 +2725,11 @@ router.post(syncPaths, requireMutatingAuth, async (req, res) => {
 
     if (liveSocial.length > 0) {
       syncMsg += ` + published live on ${liveSocial
-        .map((s) => (s.platform === "instagram" ? "Instagram" : "Facebook"))
+        .map((s) => formatPlatformLabel(s.platform))
         .join(" & ")}!`;
     } else if (queuedSocial.length > 0) {
       syncMsg += ` + queued for paced auto-publish on ${queuedSocial
-        .map((s) => (s.platform === "instagram" ? "Instagram" : "Facebook"))
+        .map((s) => formatPlatformLabel(s.platform))
         .join(" & ")}.`;
     }
     if (socialErrors.length > 0) {
@@ -2946,11 +2993,11 @@ router.get(socialListPaths, requireAuth, async (req, res) => {
 
     const result = platform
       ? await db.query(
-          "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts WHERE platform = $1 ORDER BY updated_at DESC",
+          "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts WHERE platform = $1 ORDER BY id DESC",
           [platform]
         )
       : await db.query(
-          "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY updated_at DESC"
+          "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY id DESC"
         );
 
     const items = (result.rows || []).map(parseSocialRow);
@@ -3093,7 +3140,7 @@ router.post(socialSavePaths, requireMutatingAuth, async (req, res) => {
           payloadObj.status = "draft";
           payloadObj.lastDispatchError = dispatched.error;
           dispatchErrors.push(
-            `${plt === "instagram" ? "Instagram" : "Facebook"}: ${
+            `${formatPlatformLabel(plt)}: ${
               dispatched.error || "Publish failed"
             }`
           );
@@ -3147,10 +3194,10 @@ router.post(socialSavePaths, requireMutatingAuth, async (req, res) => {
         ? queuedSaved.length > 0
           ? queuedSaved[0].queuedReason ||
             `Queued for paced auto-publish on ${queuedSaved
-              .map((p) => (p.platform === "instagram" ? "Instagram" : "Facebook"))
+              .map((p) => formatPlatformLabel(p.platform))
               .join(" & ")}.`
           : `Published live to ${savedPosts
-              .map((p) => (p.platform === "instagram" ? "Instagram" : "Facebook"))
+              .map((p) => formatPlatformLabel(p.platform))
               .join(" & ")}!`
         : "Social post saved.",
       {
@@ -3315,7 +3362,9 @@ router.post(socialPopulateAllPaths, requireMutatingAuth, async (req, res) => {
       const queueThisBlog = shouldQueueNewReels && isPub && idx < 5;
 
       // Render MP4s asynchronously in the background worker so HTTP response returns in <1s
-      const synced = await syncBlogToSocialChannels(
+      let synced = [];
+      try {
+        synced = await syncBlogToSocialChannels(
         {
           ...blog,
           tags: Array.isArray(parsedTags) ? parsedTags : [],
@@ -3331,6 +3380,9 @@ router.post(socialPopulateAllPaths, requireMutatingAuth, async (req, res) => {
           skipExternalPublish: !queueThisBlog,
         }
       );
+      } catch (blogSyncErr) {
+        console.warn("[POPULATE-ALL] Blog", blog.id, "failed:", blogSyncErr.message);
+      }
       totalSynced += synced.length;
     }
 

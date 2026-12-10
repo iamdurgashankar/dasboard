@@ -375,14 +375,47 @@ if (PgStore && global.__sessionPool) {
 app.use(session(sessionConfig));
 
 // Health endpoint
-app.get(["/health", "/api/health"], (req, res) => {
-  res.json({
+app.get(["/health", "/api/health"], async (req, res) => {
+  const payload = {
     status: "ok",
     ts: new Date().toISOString(),
     rid: req.id,
     env: isProd ? "production" : "development",
     sessionStore: PgStore ? "postgresql" : "memory+signed-token",
-  });
+  };
+
+  if (req.query?.diag === "1") {
+    try {
+      const blogCntRes = await db.query("SELECT COUNT(*) AS cnt FROM blog_posts");
+      const socGrpRes = await db.query(
+        "SELECT platform, status, COUNT(*) AS cnt FROM social_posts GROUP BY platform, status",
+      );
+      const byPlatform = {
+        instagram: 0,
+        instagram_reel: 0,
+        facebook: 0,
+        facebook_reel: 0,
+      };
+      const byStatus = {};
+      for (const r of socGrpRes.rows || []) {
+        const plt = String(r.platform || "").toLowerCase();
+        const st = String(r.status || "draft").toLowerCase();
+        const c = Number(r.cnt || 0);
+        if (plt in byPlatform) byPlatform[plt] += c;
+        byStatus[`${plt}:${st}`] = (byStatus[`${plt}:${st}`] || 0) + c;
+      }
+      payload.editorial = {
+        dbMode: typeof db.getDriverMode === "function" ? db.getDriverMode() : "unknown",
+        blogs: Number(blogCntRes.rows?.[0]?.cnt || 0),
+        socialByPlatform: byPlatform,
+        socialByStatus: byStatus,
+      };
+    } catch (diagErr) {
+      payload.editorial = { error: diagErr.message };
+    }
+  }
+
+  res.json(payload);
 });
 
 // Mount API routes (supporting both clean and .php extensions)

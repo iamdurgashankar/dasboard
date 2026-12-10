@@ -886,13 +886,26 @@ function executeEmbeddedQuery(text, params = []) {
       items = items.filter((sp) => Number(sp.id) === targetId);
       return { rows: items.slice(0, 1), rowCount: Math.min(items.length, 1) };
     }
+    if (qLower.includes("group by platform")) {
+      const map = new Map();
+      for (const sp of items) {
+        const plt = String(sp.platform || "instagram").toLowerCase();
+        const st = String(sp.status || "draft").toLowerCase();
+        const key = qLower.includes("status") ? `${plt}:${st}` : plt;
+        const cur = map.get(key) || { platform: plt, status: st, cnt: 0 };
+        cur.cnt += 1;
+        map.set(key, cur);
+      }
+      const rows = Array.from(map.values());
+      return { rows, rowCount: rows.length };
+    }
     if (qLower.includes("where platform = $1")) {
       const targetPlatform = String(params[0] || "").toLowerCase();
       items = items.filter(
         (sp) => String(sp.platform || "").toLowerCase() === targetPlatform,
       );
     }
-    const rows = items.reverse();
+    const rows = qLower.includes("order by id asc") ? items : items.reverse();
     return { rows, rowCount: rows.length };
   }
 
@@ -1160,6 +1173,10 @@ function translatePgToMySQL(text) {
 }
 
 export const db = {
+  getDriverMode() {
+    if (useEmbeddedStore) return "embedded";
+    return useMySQL ? "mysql" : "postgres";
+  },
   getSettings(key) {
     const store = getEmbeddedStore();
     const defaults = getDefaultSettings();
@@ -1584,6 +1601,16 @@ export const db = {
           "ALTER TABLE blog_posts ADD COLUMN featured_image VARCHAR(500) DEFAULT NULL",
           "ALTER TABLE blog_posts ADD COLUMN read_time INT DEFAULT 5",
           "ALTER TABLE blog_posts ADD COLUMN is_featured BOOLEAN DEFAULT FALSE",
+          "ALTER TABLE blog_posts MODIFY COLUMN content LONGTEXT",
+          "ALTER TABLE social_posts ADD COLUMN blog_id INT DEFAULT NULL",
+          "ALTER TABLE social_posts MODIFY COLUMN platform VARCHAR(50) NOT NULL",
+          "ALTER TABLE social_posts MODIFY COLUMN title VARCHAR(255) NOT NULL",
+          "ALTER TABLE social_posts MODIFY COLUMN caption LONGTEXT",
+          "ALTER TABLE social_posts MODIFY COLUMN status VARCHAR(50) DEFAULT 'draft'",
+          "ALTER TABLE social_posts MODIFY COLUMN payload LONGTEXT NOT NULL",
+          "ALTER TABLE social_posts CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+          "ALTER TABLE social_posts ADD INDEX idx_social_posts_platform_id (platform, id)",
+          "ALTER TABLE social_posts ADD INDEX idx_social_posts_updated_at (updated_at)",
           "ALTER TABLE contacts ADD COLUMN company VARCHAR(200) DEFAULT NULL",
           "ALTER TABLE contacts ADD COLUMN phone VARCHAR(50) DEFAULT NULL",
           "ALTER TABLE contacts ADD COLUMN service VARCHAR(150) DEFAULT NULL",
@@ -1604,8 +1631,35 @@ export const db = {
           try {
             await mysqlPool.query(alt);
           } catch {
-            // column already exists
+            // column or index already exists
           }
+        }
+
+        // Remove any legacy single-column UNIQUE index on social_posts (e.g. blog_id alone) that would block multi-platform rows
+        try {
+          const [idxRows] = await mysqlPool.query("SHOW INDEX FROM social_posts");
+          if (Array.isArray(idxRows)) {
+            const colsByUniqueIdx = new Map();
+            for (const r of idxRows) {
+              if (Number(r.Non_unique) !== 0) continue;
+              const kName = String(r.Key_name || "");
+              if (!kName || kName === "PRIMARY" || kName === "idx_social_posts_blog_platform") {
+                continue;
+              }
+              const arr = colsByUniqueIdx.get(kName) || [];
+              arr.push(String(r.Column_name || "").toLowerCase());
+              colsByUniqueIdx.set(kName, arr);
+            }
+            for (const [kName, cols] of colsByUniqueIdx.entries()) {
+              if (!cols.includes("platform")) {
+                await mysqlPool
+                  .query(`ALTER TABLE social_posts DROP INDEX \`${kName.replace(/`/g, "")}\``)
+                  .catch(() => {});
+              }
+            }
+          }
+        } catch {
+          // ignore index inspection errors
         }
       }
 
