@@ -3834,7 +3834,9 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                     }
                     className="apple-input px-3 py-2 text-[12px] font-semibold shrink-0"
                   >
-                    <option value="images_and_reels">Reels + Image Posts (Paced in Drip Queue)</option>
+                    <option value="images_and_reels">
+                      Distinct Reels + Blog Posts (Alternating — No Duplicate Topics)
+                    </option>
                     <option value="reels_only">Short Videos (Reels) Only</option>
                     <option value="images_only">Image Posts Only</option>
                     <option value="manual_reels">Auto Images + Manual Reels per Blog</option>

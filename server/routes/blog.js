@@ -174,6 +174,28 @@ function isReelPlatform(plt = "") {
   return plt === "instagram_reel" || plt === "facebook_reel";
 }
 
+function getSiblingFormatPlatform(plt = "") {
+  if (plt === "instagram") return "instagram_reel";
+  if (plt === "instagram_reel") return "instagram";
+  if (plt === "facebook") return "facebook_reel";
+  if (plt === "facebook_reel") return "facebook";
+  return null;
+}
+
+// Deterministically split blogs so Blog/Image Posts and 9:16 Reels always showcase DIFFERENT articles
+function shouldBlogBeReel(blog = {}) {
+  const numId = Number(blog?.id);
+  if (Number.isFinite(numId) && numId > 0) {
+    return numId % 2 !== 0;
+  }
+  const key = String(blog?.slug || blog?.title || "");
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return hash % 2 !== 0;
+}
+
 function formatPlatformLabel(plt = "") {
   if (plt === "instagram_reel") return "Instagram Reels";
   if (plt === "facebook_reel") return "Facebook Reels";
@@ -759,29 +781,49 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
   }
 
   try {
-    // Prevent duplicate external publishing if any social_posts row with same title/blog already published externally
+    // Prevent duplicate external publishing (both same-format and cross-format Post vs Reel on the same account)
     if (!options.forceRepublish && dedupeSlug) {
       try {
+        const siblingPlatform = getSiblingFormatPlatform(socialPost.platform);
         const checkRes = await db.query(
           "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts WHERE platform = $1",
           [socialPost.platform]
         );
-        const alreadyLive = (checkRes.rows || [])
+        const siblingRes = siblingPlatform
+          ? await db.query(
+              "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts WHERE platform = $1",
+              [siblingPlatform]
+            )
+          : { rows: [] };
+
+        const matchesSameArticle = (p) =>
+          p.status === "published" &&
+          Boolean(p.externalPostId) &&
+          ((socialPost.blogId && String(p.blogId) === String(socialPost.blogId)) ||
+            slugifyText(p.title) === dedupeSlug);
+
+        const alreadyLiveSame = (checkRes.rows || [])
           .map(parseSocialRow)
-          .find(
-            (p) =>
-              p.status === "published" &&
-              Boolean(p.externalPostId) &&
-              ((socialPost.blogId && String(p.blogId) === String(socialPost.blogId)) ||
-                slugifyText(p.title) === dedupeSlug)
-          );
-        if (alreadyLive) {
+          .find(matchesSameArticle);
+        if (alreadyLiveSame) {
           results.dispatched = true;
           results.alreadyPublished = true;
-          results.deliveryChannel = alreadyLive.deliveryChannel || "meta_graph_api";
-          results.externalPostId = alreadyLive.externalPostId;
-          results.externalUrl = alreadyLive.externalUrl || null;
-          results.publishedAt = alreadyLive.publishedAt || results.publishedAt;
+          results.deliveryChannel = alreadyLiveSame.deliveryChannel || "meta_graph_api";
+          results.externalPostId = alreadyLiveSame.externalPostId;
+          results.externalUrl = alreadyLiveSame.externalUrl || null;
+          results.publishedAt = alreadyLiveSame.publishedAt || results.publishedAt;
+          return results;
+        }
+
+        const alreadyLiveSibling = (siblingRes.rows || [])
+          .map(parseSocialRow)
+          .find(matchesSameArticle);
+        if (alreadyLiveSibling) {
+          results.dispatched = false;
+          results.crossFormatDuplicate = true;
+          results.error = `Skipped — this blog article is already published as a ${formatPlatformLabel(
+            siblingPlatform
+          )} on this account. Blog Posts and Reels always use different articles.`;
           return results;
         }
       } catch {
@@ -1603,23 +1645,29 @@ async function syncBlogToSocialChannels(blog, socialOptions = {}) {
   const formatAllowsImages = mode !== "reels_only";
   const formatAllowsAutoReels = mode === "images_and_reels" || mode === "reels_only";
 
+  // In combined "images_and_reels" mode, alternate blogs so Blog/Image Posts and 9:16 Reels
+  // ALWAYS use different articles (never publishing the same blog twice on IG or FB).
+  const assignReelForBlog = mode === "images_and_reels" ? shouldBlogBeReel(blog) : mode === "reels_only";
+  const allowDistinctImage = mode === "images_and_reels" ? !assignReelForBlog : formatAllowsImages;
+  const allowDistinctReel = mode === "images_and_reels" ? assignReelForBlog : formatAllowsAutoReels;
+
   const doInstagram =
     socialOptions.enableInstagram !== undefined
       ? Boolean(socialOptions.enableInstagram)
-      : Boolean(socialCfg.autoPopulateInstagram) && formatAllowsImages;
+      : Boolean(socialCfg.autoPopulateInstagram) && allowDistinctImage;
   const doFacebook =
     socialOptions.enableFacebook !== undefined
       ? Boolean(socialOptions.enableFacebook)
-      : Boolean(socialCfg.autoPopulateFacebook) && formatAllowsImages;
+      : Boolean(socialCfg.autoPopulateFacebook) && allowDistinctImage;
 
   const doInstagramReel =
     socialOptions.enableInstagramReel !== undefined
       ? Boolean(socialOptions.enableInstagramReel)
-      : Boolean(socialCfg.autoPopulateInstagramReels !== false) && formatAllowsAutoReels;
+      : Boolean(socialCfg.autoPopulateInstagramReels !== false) && allowDistinctReel;
   const doFacebookReel =
     socialOptions.enableFacebookReel !== undefined
       ? Boolean(socialOptions.enableFacebookReel)
-      : Boolean(socialCfg.autoPopulateFacebookReels !== false) && formatAllowsAutoReels;
+      : Boolean(socialCfg.autoPopulateFacebookReels !== false) && allowDistinctReel;
 
   const sharedOpts = {
     imageUrl: socialOptions.imageUrl ?? blog.featured_image,
@@ -2126,8 +2174,11 @@ async function autoBackfillAndQueueReels() {
       const isPubBlog =
         String(blog.status || "").toLowerCase() === "published" ||
         String(blog.status || "").toLowerCase() === "synced";
+      const assignReelForBlog = mode === "images_and_reels" ? shouldBlogBeReel(cleanBlog) : mode === "reels_only";
+      const blogWantsImage = mode === "images_and_reels" ? !assignReelForBlog : true;
+      const blogWantsReel = mode === "images_and_reels" ? assignReelForBlog : true;
 
-      if (wantIg && !existingKeys.has(`instagram:${blog.id}`)) {
+      if (wantIg && blogWantsImage && !existingKeys.has(`instagram:${blog.id}`) && !existingKeys.has(`instagram_reel:${blog.id}`)) {
         try {
           await upsertSocialPostForBlog(cleanBlog, "instagram", { skipExternalPublish: true });
           createdCount += 1;
@@ -2136,7 +2187,7 @@ async function autoBackfillAndQueueReels() {
         }
       }
 
-      if (wantFb && !existingKeys.has(`facebook:${blog.id}`)) {
+      if (wantFb && blogWantsImage && !existingKeys.has(`facebook:${blog.id}`) && !existingKeys.has(`facebook_reel:${blog.id}`)) {
         try {
           await upsertSocialPostForBlog(cleanBlog, "facebook", { skipExternalPublish: true });
           createdCount += 1;
@@ -2145,7 +2196,7 @@ async function autoBackfillAndQueueReels() {
         }
       }
 
-      if (wantIgReels && !existingKeys.has(`instagram_reel:${blog.id}`)) {
+      if (wantIgReels && blogWantsReel && !existingKeys.has(`instagram_reel:${blog.id}`) && !existingKeys.has(`instagram:${blog.id}`)) {
         const shouldAutoQueue = autoPubEnabled && isPubBlog && queuedIgReelsCount < 5;
         try {
           await upsertSocialPostForBlog(cleanBlog, "instagram_reel", {
@@ -2160,7 +2211,7 @@ async function autoBackfillAndQueueReels() {
         }
       }
 
-      if (wantFbReels && !existingKeys.has(`facebook_reel:${blog.id}`)) {
+      if (wantFbReels && blogWantsReel && !existingKeys.has(`facebook_reel:${blog.id}`) && !existingKeys.has(`facebook:${blog.id}`)) {
         const shouldAutoQueue = autoPubEnabled && isPubBlog && queuedFbReelsCount < 5;
         try {
           await upsertSocialPostForBlog(cleanBlog, "facebook_reel", {
@@ -2294,16 +2345,54 @@ async function processSocialDripQueue() {
       if (lastPubMs && Date.now() - lastPubMs < minGapMins * 60 * 1000) continue;
 
       // Order newest first so fresh articles & Reels publish promptly, and alternate Image <-> Reel
+      // while guaranteeing Blog Posts and Reels NEVER publish the same blog article on the same account.
       const allSocRes = await db.query(
         "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY id DESC"
       );
-      const candidates = (allSocRes.rows || []).filter(
-        (r) =>
-          r.status === "queued" &&
-          (plt === "instagram"
-            ? isInstagramFamily(r.platform)
-            : isFacebookFamily(r.platform))
+      const familyRows = (allSocRes.rows || []).filter((r) =>
+        plt === "instagram" ? isInstagramFamily(r.platform) : isFacebookFamily(r.platform)
       );
+
+      const publishedBlogIds = new Set();
+      const publishedTitleSlugs = new Set();
+      for (const r of familyRows) {
+        if (r.status === "published") {
+          if (r.blog_id !== null && r.blog_id !== undefined) {
+            publishedBlogIds.add(String(r.blog_id));
+          }
+          const tSlug = slugifyText(r.title || "");
+          if (tSlug) publishedTitleSlugs.add(tSlug);
+        }
+      }
+
+      const rawQueued = familyRows.filter((r) => r.status === "queued");
+      const candidates = [];
+      for (const r of rawQueued) {
+        const bKey = r.blog_id !== null && r.blog_id !== undefined ? String(r.blog_id) : null;
+        const tSlug = slugifyText(r.title || "");
+        const alreadyPublishedInFamily =
+          (bKey && publishedBlogIds.has(bKey)) || (tSlug && publishedTitleSlugs.has(tSlug));
+
+        if (alreadyPublishedInFamily) {
+          // Auto-demote duplicate queued format so the same blog is never posted twice (Post + Reel)
+          const parsedDup = parseSocialRow(r);
+          const demotedPayload = {
+            ...parsedDup,
+            status: "draft",
+            queuedReason: null,
+            lastDispatchError: null,
+            updatedAt: new Date().toISOString(),
+          };
+          await db
+            .query(
+              "UPDATE social_posts SET title = $1, caption = $2, status = $3, payload = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
+              [demotedPayload.title, demotedPayload.caption, "draft", JSON.stringify(demotedPayload), r.id]
+            )
+            .catch(() => {});
+          continue;
+        }
+        candidates.push(r);
+      }
       if (candidates.length === 0) continue;
 
       const preferReel = socialCfg[lastKindField] !== "reel";
@@ -2341,6 +2430,46 @@ async function processSocialDripQueue() {
             nextQueuedRow.id,
           ]
         );
+
+        // Immediately remove sibling format (Post <-> Reel) for this same blog from the queue
+        const siblingPlt = getSiblingFormatPlatform(parsed.platform);
+        if (siblingPlt && parsed.blogId) {
+          const sibRow = familyRows.find(
+            (r) =>
+              r.platform === siblingPlt &&
+              r.status === "queued" &&
+              String(r.blog_id) === String(parsed.blogId)
+          );
+          if (sibRow) {
+            const sibParsed = parseSocialRow(sibRow);
+            const sibDemoted = {
+              ...sibParsed,
+              status: "draft",
+              queuedReason: null,
+              updatedAt: new Date().toISOString(),
+            };
+            await db
+              .query(
+                "UPDATE social_posts SET title = $1, caption = $2, status = $3, payload = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
+                [sibDemoted.title, sibDemoted.caption, "draft", JSON.stringify(sibDemoted), sibRow.id]
+              )
+              .catch(() => {});
+          }
+        }
+      } else if (dispatched.crossFormatDuplicate) {
+        const demotedPayload = {
+          ...parsed,
+          status: "draft",
+          queuedReason: null,
+          lastDispatchError: null,
+          updatedAt: new Date().toISOString(),
+        };
+        await db
+          .query(
+            "UPDATE social_posts SET title = $1, caption = $2, status = $3, payload = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
+            [demotedPayload.title, demotedPayload.caption, "draft", JSON.stringify(demotedPayload), nextQueuedRow.id]
+          )
+          .catch(() => {});
       } else if (!dispatched.deferredToQueue) {
         // Prevent any permanently failing post/image from blocking subsequent Reels in the drip queue
         const attempts = Number(parsed.retryCount || 0) + 1;
@@ -2397,6 +2526,80 @@ function startDripQueueScheduler() {
   }, 12 * 1000);
 }
 
+async function reconcileCrossFormatQueue() {
+  try {
+    await ensureSocialPostsTable();
+    const res = await db.query(
+      "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY id DESC"
+    );
+    const rows = res.rows || [];
+    let demoted = 0;
+
+    for (const family of ["facebook", "instagram"]) {
+      const famRows = rows.filter((r) =>
+        family === "instagram" ? isInstagramFamily(r.platform) : isFacebookFamily(r.platform)
+      );
+      const publishedBlogs = new Set();
+      for (const r of famRows) {
+        if (r.status === "published" && r.blog_id !== null && r.blog_id !== undefined) {
+          publishedBlogs.add(String(r.blog_id));
+        }
+      }
+
+      // Group queued rows by blog_id within this platform family
+      const queuedByBlog = new Map();
+      for (const r of famRows) {
+        if (r.status !== "queued" || r.blog_id === null || r.blog_id === undefined) continue;
+        const bKey = String(r.blog_id);
+        const list = queuedByBlog.get(bKey) || [];
+        list.push(r);
+        queuedByBlog.set(bKey, list);
+      }
+
+      for (const [bKey, qList] of queuedByBlog.entries()) {
+        // 1. If already published in either Post or Reel format, demote all queued siblings to draft
+        if (publishedBlogs.has(bKey)) {
+          for (const r of qList) {
+            const p = parseSocialRow(r);
+            const next = { ...p, status: "draft", queuedReason: null, updatedAt: new Date().toISOString() };
+            await db
+              .query(
+                "UPDATE social_posts SET title = $1, caption = $2, status = $3, payload = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
+                [next.title, next.caption, "draft", JSON.stringify(next), r.id]
+              )
+              .catch(() => {});
+            demoted += 1;
+          }
+          continue;
+        }
+
+        // 2. If queued in BOTH Post and Reel for the same blog, keep only the assigned format (even=Post, odd=Reel)
+        if (qList.length > 1) {
+          const wantReel = shouldBlogBeReel({ id: Number(bKey) });
+          for (const r of qList) {
+            const rowIsReel = isReelPlatform(r.platform);
+            if (rowIsReel !== wantReel) {
+              const p = parseSocialRow(r);
+              const next = { ...p, status: "draft", queuedReason: null, updatedAt: new Date().toISOString() };
+              await db
+                .query(
+                  "UPDATE social_posts SET title = $1, caption = $2, status = $3, payload = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5",
+                  [next.title, next.caption, "draft", JSON.stringify(next), r.id]
+                )
+                .catch(() => {});
+              demoted += 1;
+            }
+          }
+        }
+      }
+    }
+    return demoted;
+  } catch (err) {
+    console.warn("[CROSS-FORMAT-RECONCILE] Warning:", err.message);
+    return 0;
+  }
+}
+
 setTimeout(async () => {
   try {
     const gotCleanupLock = await acquireDistributedLock("startup_deduplicate", 60 * 1000);
@@ -2404,9 +2607,10 @@ setTimeout(async () => {
       try {
         const cleaned = await deduplicateEditorialTables();
         const healed = await healRateLimitedSocialPosts();
-        if (cleaned.removedBlogs > 0 || cleaned.removedSocial > 0 || healed > 0) {
+        const demoted = await reconcileCrossFormatQueue();
+        if (cleaned.removedBlogs > 0 || cleaned.removedSocial > 0 || healed > 0 || demoted > 0) {
           console.log(
-            `[DEDUP] Cleaned ${cleaned.removedBlogs} dup blogs, ${cleaned.removedSocial} dup social posts, healed ${healed} rate-limited posts.`
+            `[DEDUP] Cleaned ${cleaned.removedBlogs} dup blogs, ${cleaned.removedSocial} dup social posts, healed ${healed} rate-limited posts, deduplicated ${demoted} cross-format queued items.`
           );
         }
       } finally {
@@ -3362,6 +3566,9 @@ router.post(socialPopulateAllPaths, requireMutatingAuth, async (req, res) => {
       const queueThisBlog = shouldQueueNewReels && isPub && idx < 5;
 
       // Render MP4s asynchronously in the background worker so HTTP response returns in <1s
+      // When populating both Posts + Reels, split blogs (even = Post, odd = Reel) so both formats use different articles
+      const splitFormats = !reelsOnly && Boolean(includeReels);
+      const assignReel = splitFormats ? shouldBlogBeReel(blog) : Boolean(reelsOnly);
       let synced = [];
       try {
         synced = await syncBlogToSocialChannels(
@@ -3370,10 +3577,10 @@ router.post(socialPopulateAllPaths, requireMutatingAuth, async (req, res) => {
           tags: Array.isArray(parsedTags) ? parsedTags : [],
         },
         {
-          enableInstagram: !reelsOnly,
-          enableFacebook: !reelsOnly,
-          enableInstagramReel: Boolean(includeReels || reelsOnly),
-          enableFacebookReel: Boolean(includeReels || reelsOnly),
+          enableInstagram: splitFormats ? !assignReel : !reelsOnly,
+          enableFacebook: splitFormats ? !assignReel : !reelsOnly,
+          enableInstagramReel: splitFormats ? assignReel : Boolean(includeReels || reelsOnly),
+          enableFacebookReel: splitFormats ? assignReel : Boolean(includeReels || reelsOnly),
           lazyVideo: true,
           forceOverwrite: Boolean(forceOverwrite),
           queueOnly: queueThisBlog,
