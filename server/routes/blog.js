@@ -94,11 +94,13 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const DEFAULT_AUTOMATION_CONFIG = {
   enabled: true,
-  intervalMinutes: 360,
+  intervalMinutes: 1440,
   autoPublish: true,
   maxPerRun: 10,
+  maxDailyBlogs: 10,
   categoryOverride: "Auto",
   autoPopulateSocial: true,
+  dailyQuota10Applied: true,
   lastRunAt: null,
   lastImportedCount: 0,
   lastSkippedCount: 0,
@@ -135,8 +137,9 @@ const DEFAULT_SOCIAL_CONFIG = {
   connectedPages: [],
   connectedAt: null,
   lastVerifiedAt: null,
-  socialMinIntervalMinutes: 30,
-  maxDailySocialPosts: 12,
+  socialMinIntervalMinutes: 120,
+  maxDailySocialPosts: 10,
+  dailyQuota10Applied: true,
   facebookCooldownUntil: null,
   instagramCooldownUntil: null,
   lastFacebookPublishedAt: null,
@@ -172,6 +175,59 @@ function isFacebookFamily(plt = "") {
 
 function isReelPlatform(plt = "") {
   return plt === "instagram_reel" || plt === "facebook_reel";
+}
+
+// Calendar-day key in Asia/Kolkata (UTC+05:30) for consistent daily 10/platform quotas
+function getIstDayKey(dateInput = Date.now()) {
+  const ms =
+    dateInput instanceof Date
+      ? dateInput.getTime()
+      : typeof dateInput === "number"
+      ? dateInput
+      : new Date(dateInput).getTime();
+  if (!Number.isFinite(ms)) return "";
+  const ist = new Date(ms + 330 * 60 * 1000);
+  return ist.toISOString().slice(0, 10);
+}
+
+async function countPublishedSocialToday(family) {
+  try {
+    const todayKey = getIstDayKey();
+    const res = await db.query(
+      "SELECT id, platform, status, payload, updated_at FROM social_posts ORDER BY id DESC LIMIT 400"
+    );
+    let count = 0;
+    for (const r of res.rows || []) {
+      if (r.status !== "published") continue;
+      const inFam =
+        family === "instagram" ? isInstagramFamily(r.platform) : isFacebookFamily(r.platform);
+      if (!inFam) continue;
+      const parsed = parseSocialRow(r);
+      const ts = parsed.publishedAt || r.updated_at || parsed.updatedAt;
+      if (ts && getIstDayKey(ts) === todayKey) {
+        count += 1;
+      }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+async function countBlogsCreatedToday() {
+  try {
+    const todayKey = getIstDayKey();
+    const res = await db.query("SELECT id, created_at FROM blog_posts ORDER BY id DESC LIMIT 100");
+    let count = 0;
+    for (const r of res.rows || []) {
+      if (r.created_at && getIstDayKey(r.created_at) === todayKey) {
+        count += 1;
+      }
+    }
+    return count;
+  } catch {
+    return 0;
+  }
 }
 
 function getSiblingFormatPlatform(plt = "") {
@@ -872,13 +928,26 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
     }
 
     if (!options.manualPublish) {
-      const minGapMins = Math.max(10, Number(socialCfg.socialMinIntervalMinutes) || 30);
+      const dailyLimit = Math.max(1, Number(socialCfg.maxDailySocialPosts) || 10);
+      const publishedToday = await countPublishedSocialToday(
+        isIgPlatform ? "instagram" : "facebook"
+      );
+      if (publishedToday >= dailyLimit) {
+        results.deferredToQueue = true;
+        results.dailyLimitReached = true;
+        results.queueNote = `Daily limit reached (${publishedToday}/${dailyLimit} published today on ${
+          isIgPlatform ? "Instagram" : "Facebook"
+        }). Queued automatically for tomorrow.`;
+        return results;
+      }
+
+      const minGapMins = Math.max(10, Number(socialCfg.socialMinIntervalMinutes) || 120);
       const lastPubMs = socialCfg[lastPubField]
         ? new Date(socialCfg[lastPubField]).getTime()
         : 0;
       if (lastPubMs && Date.now() - lastPubMs < minGapMins * 60 * 1000) {
         results.deferredToQueue = true;
-        results.queueNote = `Queued in Anti-Spam Drip Scheduler (spaced ${minGapMins}m apart to prevent Meta rate limits).`;
+        results.queueNote = `Queued in Anti-Spam Drip Scheduler (spaced ${minGapMins}m apart, max ${dailyLimit}/day).`;
         return results;
       }
     }
@@ -1794,7 +1863,23 @@ async function runDailyDevAutomation({
     ? blogConfig.categories
     : ["Engineering", "Architecture", "AI & Systems", "Cloud & DevOps", "Product Strategy", "Security"];
 
-  const count = Math.min(Math.max(Number(maxPerRun) || 10, 1), 25);
+  const currentAuto = await loadAutomationConfig();
+  const dailyBlogCap = Math.max(1, Number(currentAuto.maxDailyBlogs) || 10);
+  const blogsToday = await countBlogsCreatedToday();
+  const remainingBlogsToday = Math.max(0, dailyBlogCap - blogsToday);
+  if (remainingBlogsToday <= 0) {
+    return {
+      dailyLimitReached: true,
+      importedCount: 0,
+      skippedCount: 0,
+      socialGeneratedCount: 0,
+      posts: [],
+      automation: currentAuto,
+    };
+  }
+
+  const maxToImport = Math.min(Math.max(Number(maxPerRun) || 10, 1), remainingBlogsToday);
+  const count = Math.min(25, Math.max(maxToImport * 2, 12));
 
   const gqlQuery = {
     query: `query AnonymousFeed($first: Int) {
@@ -1850,6 +1935,7 @@ async function runDailyDevAutomation({
     autoPopulateSocial !== false && socialCfg.autoPopulateDailyDev !== false;
 
   for (const edge of edges) {
+    if (importedPosts.length >= maxToImport) break;
     const node = edge?.node;
     if (!node || !node.title) continue;
 
@@ -2320,7 +2406,9 @@ async function processSocialDripQueue() {
   try {
     await ensureSocialPostsTable();
     const socialCfg = await loadSocialConfig();
-    const minGapMins = Math.max(10, Number(socialCfg.socialMinIntervalMinutes) || 30);
+    const minGapMins = Math.max(10, Number(socialCfg.socialMinIntervalMinutes) || 120);
+    const maxDailyPerPlatform = Math.max(1, Number(socialCfg.maxDailySocialPosts) || 10);
+    const todayKey = getIstDayKey();
 
     for (const plt of ["facebook", "instagram"]) {
       const hasCreds =
@@ -2355,6 +2443,7 @@ async function processSocialDripQueue() {
 
       const publishedBlogIds = new Set();
       const publishedTitleSlugs = new Set();
+      let publishedTodayCount = 0;
       for (const r of familyRows) {
         if (r.status === "published") {
           if (r.blog_id !== null && r.blog_id !== undefined) {
@@ -2362,7 +2451,17 @@ async function processSocialDripQueue() {
           }
           const tSlug = slugifyText(r.title || "");
           if (tSlug) publishedTitleSlugs.add(tSlug);
+          const parsedPub = parseSocialRow(r);
+          const pubTs = parsedPub.publishedAt || r.updated_at || parsedPub.updatedAt;
+          if (pubTs && getIstDayKey(pubTs) === todayKey) {
+            publishedTodayCount += 1;
+          }
         }
+      }
+
+      // Enforce hard daily cap (default 10 posts/reels per day per platform)
+      if (publishedTodayCount >= maxDailyPerPlatform) {
+        continue;
       }
 
       const rawQueued = familyRows.filter((r) => r.status === "queued");
@@ -2602,6 +2701,25 @@ async function reconcileCrossFormatQueue() {
 
 setTimeout(async () => {
   try {
+    // One-time migration on live DB to apply 10/day caps per platform (Blog, IG, FB)
+    const curAuto = await loadAutomationConfig();
+    if (!curAuto.dailyQuota10Applied) {
+      await saveAutomationConfig({
+        intervalMinutes: 1440,
+        maxPerRun: 10,
+        maxDailyBlogs: 10,
+        dailyQuota10Applied: true,
+      }).catch(() => {});
+    }
+    const curSoc = await loadSocialConfig();
+    if (!curSoc.dailyQuota10Applied) {
+      await saveSocialConfig({
+        maxDailySocialPosts: 10,
+        socialMinIntervalMinutes: 120,
+        dailyQuota10Applied: true,
+      }).catch(() => {});
+    }
+
     const gotCleanupLock = await acquireDistributedLock("startup_deduplicate", 60 * 1000);
     if (gotCleanupLock) {
       try {
@@ -3121,9 +3239,11 @@ router.post(automationConfigPaths, requireMutatingAdmin, async (req, res) => {
     const nextCfg = {
       ...current,
       enabled: Boolean(body.enabled),
-      intervalMinutes: Math.max(15, Number(body.intervalMinutes) || 360),
+      intervalMinutes: Math.max(15, Number(body.intervalMinutes) || 1440),
       autoPublish: body.autoPublish !== undefined ? Boolean(body.autoPublish) : current.autoPublish,
       maxPerRun: Math.min(25, Math.max(1, Number(body.maxPerRun) || current.maxPerRun || 10)),
+      maxDailyBlogs: Math.min(50, Math.max(1, Number(body.maxDailyBlogs) || current.maxDailyBlogs || 10)),
+      dailyQuota10Applied: true,
       categoryOverride: body.categoryOverride || current.categoryOverride || "Auto",
       autoPopulateSocial:
         body.autoPopulateSocial !== undefined
@@ -3154,6 +3274,14 @@ router.post(automationRunPaths, requireMutatingAuth, async (req, res) => {
           : saved.autoPopulateSocial !== false,
       authorId: req.session?.user_id || 1,
     });
+    if (result.dailyLimitReached) {
+      return sendJsonResponse(
+        res,
+        "success",
+        `Daily blog limit reached (${saved.maxDailyBlogs || 10}/${saved.maxDailyBlogs || 10} published today). Next automated pull runs tomorrow.`,
+        result
+      );
+    }
     if (result.alreadyRunning) {
       return sendJsonResponse(
         res,
@@ -3818,8 +3946,13 @@ router.post(socialConfigPaths, requireMutatingAdmin, async (req, res) => {
       ...body,
       socialMinIntervalMinutes: Math.max(
         10,
-        Number(body.socialMinIntervalMinutes) || current.socialMinIntervalMinutes || 30
+        Number(body.socialMinIntervalMinutes) || current.socialMinIntervalMinutes || 120
       ),
+      maxDailySocialPosts: Math.min(
+        50,
+        Math.max(1, Number(body.maxDailySocialPosts) || current.maxDailySocialPosts || 10)
+      ),
+      dailyQuota10Applied: true,
       facebookCooldownUntil: body.clearCooldown ? null : current.facebookCooldownUntil || null,
       instagramCooldownUntil: body.clearCooldown ? null : current.instagramCooldownUntil || null,
       lastFacebookPublishedAt: current.lastFacebookPublishedAt || null,

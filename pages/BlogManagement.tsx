@@ -343,6 +343,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     intervalMinutes: number;
     autoPublish: boolean;
     maxPerRun: number;
+    maxDailyBlogs: number;
     categoryOverride: string;
     autoPopulateSocial: boolean;
     lastRunAt: string | null;
@@ -352,9 +353,10 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     lastError: string | null;
   }>({
     enabled: true,
-    intervalMinutes: 360,
+    intervalMinutes: 1440,
     autoPublish: true,
     maxPerRun: 10,
+    maxDailyBlogs: 10,
     categoryOverride: 'Auto',
     autoPopulateSocial: true,
     lastRunAt: null,
@@ -1679,19 +1681,20 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
 
             <label className="apple-subcard p-3 rounded-[12px] space-y-1.5 block">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--apple-text-tertiary)]">
-                Articles Per Pull
+                Daily Blog Limit
               </span>
               <select
-                value={automationConfig.maxPerRun}
-                onChange={(e) =>
-                  setAutomationConfig((prev) => ({ ...prev, maxPerRun: Number(e.target.value) }))
-                }
+                value={automationConfig.maxDailyBlogs || automationConfig.maxPerRun || 10}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setAutomationConfig((prev) => ({ ...prev, maxPerRun: val, maxDailyBlogs: val }));
+                }}
                 className="w-full apple-input px-2.5 py-1.5 text-[13px] rounded-[8px]"
               >
-                <option value={5}>5 articles</option>
-                <option value={10}>10 articles</option>
-                <option value={15}>15 articles</option>
-                <option value={20}>20 articles</option>
+                <option value={5}>5 articles / day</option>
+                <option value={10}>10 articles / day</option>
+                <option value={15}>15 articles / day</option>
+                <option value={20}>20 articles / day</option>
               </select>
             </label>
 
@@ -3968,26 +3971,52 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
               <div className="apple-subcard p-3.5 rounded-[12px] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <p className="text-[13px] font-semibold text-[var(--apple-text-primary)]">
-                    Anti-Spam Drip Pacing Interval (Meta Rate-Limit Protection)
+                    Daily Limit Per Platform (Instagram &amp; Facebook)
                   </p>
                   <p className="text-[11px] text-[var(--apple-text-secondary)]">
-                    Minimum gap between automated IG/FB posts to prevent &ldquo;User is performing too many actions&rdquo;
+                    Maximum total posts + Reels auto-published per day on each platform (distinct blog articles)
                   </p>
                 </div>
                 <select
-                  value={socialConfig.socialMinIntervalMinutes || 30}
+                  value={(socialConfig as any).maxDailySocialPosts || 10}
                   onChange={(e) =>
                     setSocialConfig({
                       ...socialConfig,
-                      socialMinIntervalMinutes: Number(e.target.value) || 30,
+                      maxDailySocialPosts: Number(e.target.value) || 10,
+                    } as any)
+                  }
+                  className="apple-input px-3 py-2 text-[12.5px] font-semibold shrink-0"
+                >
+                  <option value={5}>5 / day per platform</option>
+                  <option value={10}>10 / day per platform (Recommended)</option>
+                  <option value={15}>15 / day per platform</option>
+                  <option value={20}>20 / day per platform</option>
+                </select>
+              </div>
+
+              <div className="apple-subcard p-3.5 rounded-[12px] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="text-[13px] font-semibold text-[var(--apple-text-primary)]">
+                    Anti-Spam Drip Pacing Interval (Meta Rate-Limit Protection)
+                  </p>
+                  <p className="text-[11px] text-[var(--apple-text-secondary)]">
+                    Minimum gap between automated IG/FB posts to spread your daily quota smoothly
+                  </p>
+                </div>
+                <select
+                  value={socialConfig.socialMinIntervalMinutes || 120}
+                  onChange={(e) =>
+                    setSocialConfig({
+                      ...socialConfig,
+                      socialMinIntervalMinutes: Number(e.target.value) || 120,
                     })
                   }
                   className="apple-input px-3 py-2 text-[12.5px] font-semibold shrink-0"
                 >
-                  <option value={15}>Every 15 minutes</option>
-                  <option value={30}>Every 30 minutes (Recommended)</option>
+                  <option value={30}>Every 30 minutes</option>
                   <option value={60}>Every 60 minutes</option>
-                  <option value={120}>Every 2 hours</option>
+                  <option value={120}>Every 2 hours (10/day Recommended)</option>
+                  <option value={180}>Every 3 hours</option>
                 </select>
               </div>
 
