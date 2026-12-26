@@ -27,17 +27,27 @@ interface SocialConfig {
   autoPopulateFacebook: boolean;
   autoPopulateInstagramReels?: boolean;
   autoPopulateFacebookReels?: boolean;
+  autoPopulateThreads?: boolean;
   socialPublishFormat?: 'images_and_reels' | 'reels_only' | 'images_only' | 'manual_reels';
   autoSyncOnBlogUpdate: boolean;
   autoPopulateDailyDev: boolean;
   autoPublishOnBlogPublish: boolean;
   socialMinIntervalMinutes: number;
+  maxDailySocialPosts?: number;
+  requireDailyApproval?: boolean;
+  approvalEmail?: string;
+  dailyApprovalSendHourIst?: number;
+  approvedDayKey?: string | null;
+  approvedAt?: string | null;
   facebookCooldownUntil?: string | null;
   instagramCooldownUntil?: string | null;
+  threadsCooldownUntil?: string | null;
   lastFacebookPublishedAt?: string | null;
   lastInstagramPublishedAt?: string | null;
+  lastThreadsPublishedAt?: string | null;
   instagramHandle: string;
   facebookPageName: string;
+  threadsHandle?: string;
   defaultHashtags: string[];
   ctaTemplate: string;
   defaultSocialImageUrl?: string;
@@ -50,6 +60,8 @@ interface SocialConfig {
   instagramAccessToken: string;
   facebookPageId: string;
   facebookAccessToken: string;
+  threadsUserId?: string;
+  threadsAccessToken?: string;
   webhookUrl: string;
   connectedPages?: ConnectedMetaPage[];
   connectedAt?: string | null;
@@ -80,17 +92,27 @@ const DEFAULT_SOCIAL_CONFIG: SocialConfig = {
   autoPopulateFacebook: true,
   autoPopulateInstagramReels: true,
   autoPopulateFacebookReels: true,
+  autoPopulateThreads: true,
   socialPublishFormat: 'images_and_reels',
   autoSyncOnBlogUpdate: true,
   autoPopulateDailyDev: true,
   autoPublishOnBlogPublish: true,
-  socialMinIntervalMinutes: 30,
+  socialMinIntervalMinutes: 120,
+  maxDailySocialPosts: 10,
+  requireDailyApproval: true,
+  approvalEmail: 'admin@devinquire.com',
+  dailyApprovalSendHourIst: 9,
+  approvedDayKey: null,
+  approvedAt: null,
   facebookCooldownUntil: null,
   instagramCooldownUntil: null,
+  threadsCooldownUntil: null,
   lastFacebookPublishedAt: null,
   lastInstagramPublishedAt: null,
+  lastThreadsPublishedAt: null,
   instagramHandle: '@devinquire',
   facebookPageName: 'DevInquire',
+  threadsHandle: '@devinquire',
   defaultHashtags: ['DevInquire', 'SoftwareEngineering', 'TechInsights'],
   ctaTemplate: 'Read the full engineering breakdown:',
   defaultSocialImageUrl: '',
@@ -103,6 +125,8 @@ const DEFAULT_SOCIAL_CONFIG: SocialConfig = {
   instagramAccessToken: '',
   facebookPageId: '',
   facebookAccessToken: '',
+  threadsUserId: '',
+  threadsAccessToken: '',
   webhookUrl: '',
   connectedPages: [],
   connectedAt: null,
@@ -121,6 +145,12 @@ const InstagramIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4'
 const FacebookIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) => (
   <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
     <path d="M22.675 0h-21.35c-.732 0-1.325.593-1.325 1.325v21.351c0 .731.593 1.324 1.325 1.324h11.495v-9.294h-3.128v-3.622h3.128v-2.671c0-3.1 1.893-4.788 4.659-4.788 1.325 0 2.463.099 2.795.143v3.24l-1.918.001c-1.504 0-1.795.715-1.795 1.763v2.313h3.587l-.467 3.622h-3.12v9.293h6.116c.73 0 1.323-.593 1.323-1.325v-21.35c0-.732-.593-1.325-1.325-1.325z" />
+  </svg>
+);
+
+const ThreadsIcon: React.FC<{ className?: string }> = ({ className = 'w-4 h-4' }) => (
+  <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+    <path d="M12.186 24h-.007c-3.581-.024-6.334-1.205-8.184-3.509C2.35 18.44 1.5 15.586 1.472 12.01v-.017c.03-3.579.879-6.43 2.525-8.482C5.845 1.205 8.6.024 12.18 0h.014c2.746.02 5.043.725 6.826 2.098 1.677 1.29 2.858 3.13 3.509 5.467l-2.04.569c-1.104-3.96-3.898-5.984-8.304-6.015-2.91.022-5.11.936-6.54 2.717C4.307 6.504 3.616 8.914 3.589 12c.027 3.086.718 5.496 2.057 7.164 1.43 1.783 3.631 2.698 6.54 2.717 2.623-.02 4.358-.631 5.8-2.045 1.647-1.613 1.618-3.593 1.09-4.798-.31-.71-.873-1.3-1.634-1.75-.192 1.352-.622 2.446-1.284 3.272-.886 1.102-2.14 1.704-3.73 1.79-1.202.065-2.361-.218-3.259-.801-1.063-.689-1.685-1.74-1.752-2.964-.065-1.19.408-2.285 1.33-3.082.88-.76 2.119-1.207 3.583-1.291a13.853 13.853 0 0 1 3.02.142c-.126-.742-.375-1.332-.75-1.757-.513-.586-1.308-.883-2.359-.89h-.029c-.844 0-1.992.232-2.721 1.32l-1.757-1.18c.98-1.454 2.568-2.256 4.478-2.256h.044c3.194.02 5.097 1.975 5.287 5.388.108.046.216.094.321.142 1.49.7 2.58 1.761 3.154 3.07.797 1.82.871 4.79-1.548 7.158-1.85 1.81-4.094 2.628-7.277 2.65Zm1.003-11.69c-.242 0-.487.007-.739.021-1.836.103-2.98.946-2.916 2.143.067 1.256 1.452 1.839 2.784 1.767 1.224-.065 2.818-.543 3.086-3.71a10.5 10.5 0 0 0-2.215-.221Z" />
   </svg>
 );
 
@@ -225,14 +255,18 @@ const formatChannelName = (plt: string) => {
   if (plt === 'instagram_reel') return 'Instagram Reels';
   if (plt === 'facebook_reel') return 'Facebook Reels';
   if (plt === 'instagram') return 'Instagram';
+  if (plt === 'threads') return 'Threads';
   return 'Facebook';
 };
 
 const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
   const isAdmin = currentUser?.role === 'Admin';
   const [activeChannel, setActiveChannel] = useState<
-    'blog' | 'instagram' | 'instagram_reel' | 'facebook' | 'facebook_reel'
+    'blog' | 'instagram' | 'instagram_reel' | 'facebook' | 'facebook_reel' | 'threads'
   >('blog');
+  const [approvalStatus, setApprovalStatus] = useState<any>(null);
+  const [isApprovingToday, setIsApprovingToday] = useState(false);
+  const [isSendingApprovalEmail, setIsSendingApprovalEmail] = useState(false);
 
   const [blogs, setBlogs] = useState<any[]>([]);
   const [socialPosts, setSocialPosts] = useState<SocialPost[]>([]);
@@ -454,10 +488,12 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     fetchBlogConfig();
     fetchSocialConfig();
     fetchAutomationStatus();
+    fetchApprovalStatus();
 
     const syncInterval = window.setInterval(() => {
       fetchSocialPosts();
       fetchSocialConfig();
+      fetchApprovalStatus();
     }, 45000);
     const onWinFocus = () => {
       fetchBlogs();
@@ -508,6 +544,57 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
       }
     } catch {
       // keep default automation config
+    }
+  };
+
+  const fetchApprovalStatus = async () => {
+    try {
+      const res = await api.blog.getApprovalStatus();
+      if (res.status === 'success' && res.data) {
+        setApprovalStatus(res.data);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleApproveTodayBatch = async () => {
+    setIsApprovingToday(true);
+    setError(null);
+    try {
+      const res = await api.blog.approveTodayBatch();
+      if (res.status === 'success') {
+        if (res.data) setApprovalStatus(res.data);
+        await Promise.all([fetchBlogs(), fetchSocialPosts(), fetchSocialConfig()]);
+        showToast(
+          res.message ||
+            'Approved! Publishing started across Blog, Instagram, Facebook & Threads.'
+        );
+      } else {
+        setError(res.message || 'Failed to approve today’s publishing batch.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to approve today’s publishing batch.');
+    } finally {
+      setIsApprovingToday(false);
+    }
+  };
+
+  const handleSendApprovalEmailNow = async () => {
+    setIsSendingApprovalEmail(true);
+    setError(null);
+    try {
+      const res = await api.blog.sendDailyApprovalEmail();
+      if (res.status === 'success') {
+        await fetchApprovalStatus();
+        showToast(res.message || 'Daily approval email sent to admin inbox!');
+      } else {
+        setError(res.message || 'Failed to send daily approval email.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to send daily approval email.');
+    } finally {
+      setIsSendingApprovalEmail(false);
     }
   };
 
@@ -1305,6 +1392,11 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     [socialPosts]
   );
 
+  const threadsPosts = useMemo(
+    () => socialPosts.filter((p) => p.platform === 'threads'),
+    [socialPosts]
+  );
+
   const filteredBlogs = useMemo(() => {
     return blogs.filter((b) => {
       const matchesStatus =
@@ -1330,6 +1422,8 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
         ? instagramReelPosts
         : activeChannel === 'facebook_reel'
         ? facebookReelPosts
+        : activeChannel === 'threads'
+        ? threadsPosts
         : facebookPosts;
     return base.filter((sp) => {
       const matchesStatus = statusFilter === 'all' || sp.status === statusFilter;
@@ -1349,6 +1443,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     instagramReelPosts,
     facebookPosts,
     facebookReelPosts,
+    threadsPosts,
     statusFilter,
     categoryFilter,
     searchQuery,
@@ -1365,6 +1460,8 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
     const fbQueued = facebookPosts.filter((p) => p.status === 'queued').length;
     const fbReelLive = facebookReelPosts.filter((p) => p.status === 'published').length;
     const fbReelQueued = facebookReelPosts.filter((p) => p.status === 'queued').length;
+    const thLive = threadsPosts.filter((p) => p.status === 'published').length;
+    const thQueued = threadsPosts.filter((p) => p.status === 'queued').length;
     return {
       total: blogs.length,
       published,
@@ -1385,9 +1482,13 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
       fbReelLive,
       fbReelQueued,
       fbReelDrafts: Math.max(0, facebookReelPosts.length - fbReelLive - fbReelQueued),
+      thTotal: threadsPosts.length,
+      thLive,
+      thQueued,
+      thDrafts: Math.max(0, threadsPosts.length - thLive - thQueued),
       categories: blogConfig.categories.length,
     };
-  }, [blogs, instagramPosts, instagramReelPosts, facebookPosts, facebookReelPosts, blogConfig.categories]);
+  }, [blogs, instagramPosts, instagramReelPosts, facebookPosts, facebookReelPosts, threadsPosts, blogConfig.categories]);
 
   const activeCounts = useMemo(() => {
     if (activeChannel === 'instagram') {
@@ -1420,6 +1521,14 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
         published: stats.fbReelLive,
         queued: stats.fbReelQueued,
         drafts: stats.fbReelDrafts,
+      };
+    }
+    if (activeChannel === 'threads') {
+      return {
+        total: stats.thTotal,
+        published: stats.thLive,
+        queued: stats.thQueued,
+        drafts: stats.thDrafts,
       };
     }
     return { total: stats.total, published: stats.published, queued: 0, drafts: stats.drafts };
@@ -1795,6 +1904,95 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
         </div>
       )}
 
+      {/* Daily Publishing Approval Bar (1 Email/Day + 1-Click Approve & Publish All Platforms) */}
+      {approvalStatus && approvalStatus.requireDailyApproval && (
+        <div
+          className={`apple-card p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 border ${
+            approvalStatus.isApprovedToday
+              ? 'border-[#28CD41]/30 bg-[#28CD41]/[0.05]'
+              : 'border-[#FF9500]/35 bg-[#FF9500]/[0.06]'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-10 h-10 rounded-[12px] flex items-center justify-center shrink-0 ${
+                approvalStatus.isApprovedToday
+                  ? 'bg-[#28CD41]/15 text-[#248A3D] dark:text-[#30D158]'
+                  : 'bg-[#FF9500]/15 text-[#FF9500]'
+              }`}
+            >
+              <i
+                className={`fas ${
+                  approvalStatus.isApprovedToday ? 'fa-circle-check' : 'fa-envelope-circle-check'
+                } text-base`}
+              ></i>
+            </div>
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                <p className="text-[13.5px] font-semibold text-[var(--apple-text-primary)]">
+                  {approvalStatus.isApprovedToday
+                    ? `Today's Batch Approved (${approvalStatus.todayKey}) — Auto-Publishing Active`
+                    : `Daily Publishing Awaiting Your Approval (${approvalStatus.todayKey})`}
+                </p>
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-black/[0.06] dark:bg-white/[0.08] text-[var(--apple-text-secondary)]">
+                  Max {approvalStatus.dailyLimit || 10}/day per platform
+                </span>
+              </div>
+              <p className="text-[12px] text-[var(--apple-text-secondary)] leading-relaxed">
+                {approvalStatus.isApprovedToday
+                  ? `Approved by ${approvalStatus.approvedBy || 'Admin'}. Published today: IG ${
+                      approvalStatus.publishedToday?.instagram || 0
+                    }/${approvalStatus.dailyLimit || 10} • FB ${
+                      approvalStatus.publishedToday?.facebook || 0
+                    }/${approvalStatus.dailyLimit || 10} • Threads ${
+                      approvalStatus.publishedToday?.threads || 0
+                    }/${approvalStatus.dailyLimit || 10}.`
+                  : `Posts across Blog, Instagram, Facebook & Threads are paused until you approve. Daily approval email is sent once/day to ${
+                      approvalStatus.approvalEmail || 'admin@devinquire.com'
+                    }.`}
+              </p>
+            </div>
+          </div>
+
+          {isAdmin && (
+            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              <button
+                type="button"
+                disabled={isSendingApprovalEmail}
+                onClick={handleSendApprovalEmailNow}
+                className="h-9 px-3.5 apple-secondary-btn rounded-[10px] text-[12px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                title="Send today's approval digest email to Admin inbox now"
+              >
+                <i
+                  className={`fas ${
+                    isSendingApprovalEmail ? 'fa-spinner fa-spin' : 'fa-paper-plane'
+                  } text-[var(--apple-blue)] text-xs`}
+                ></i>
+                <span>{isSendingApprovalEmail ? 'Sending Email…' : 'Send Approval Email'}</span>
+              </button>
+
+              {!approvalStatus.isApprovedToday && (
+                <button
+                  type="button"
+                  disabled={isApprovingToday}
+                  onClick={handleApproveTodayBatch}
+                  className="h-9 px-4 rounded-[10px] bg-[#248A3D] hover:bg-[#1E7A34] text-white badge-white text-[12.5px] font-semibold inline-flex items-center gap-2 shadow-sm transition disabled:opacity-60"
+                >
+                  <i
+                    className={`fas ${
+                      isApprovingToday ? 'fa-spinner fa-spin' : 'fa-check-double'
+                    } text-xs badge-white`}
+                  ></i>
+                  <span className="badge-white">
+                    {isApprovingToday ? 'Approving…' : 'Approve & Publish All Platforms'}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* KPI Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
         <div
@@ -2028,6 +2226,28 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                 }`}
               >
                 {stats.fbReelTotal}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveChannel('threads')}
+              className={`h-9 px-3.5 rounded-[9px] text-[13px] font-semibold inline-flex items-center gap-2 transition-all whitespace-nowrap ${
+                activeChannel === 'threads'
+                  ? 'bg-[#111111] dark:bg-white text-white dark:text-[#111111] shadow-sm'
+                  : 'text-[var(--apple-text-secondary)] hover:text-[var(--apple-text-primary)]'
+              }`}
+            >
+              <ThreadsIcon className="w-3.5 h-3.5" />
+              <span>Threads</span>
+              <span
+                className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+                  activeChannel === 'threads'
+                    ? 'bg-white/20 dark:bg-black/15 text-white dark:text-[#111111]'
+                    : 'bg-black/[0.06] dark:bg-white/[0.08] text-[var(--apple-text-tertiary)]'
+                }`}
+              >
+                {stats.thTotal}
               </span>
             </button>
           </div>
@@ -2937,6 +3157,7 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                   {filteredSocialPosts.slice(0, visibleLimit).map((post) => {
                     const isIg =
                       post.platform === 'instagram' || post.platform === 'instagram_reel';
+                    const isThreads = post.platform === 'threads';
                     const isReel =
                       post.platform === 'instagram_reel' ||
                       post.platform === 'facebook_reel' ||
@@ -2955,6 +3176,8 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                                 className={`w-9 h-9 rounded-full text-white flex items-center justify-center shrink-0 ${
                                   isIg
                                     ? 'bg-gradient-to-tr from-[#F58529] via-[#DD2A7B] to-[#8134AF]'
+                                    : isThreads
+                                    ? 'bg-[#111111]'
                                     : 'bg-[#1877F2]'
                                 }`}
                               >
@@ -2962,6 +3185,8 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                                   <i className="fas fa-clapperboard text-xs badge-white"></i>
                                 ) : isIg ? (
                                   <InstagramIcon className="w-4 h-4" />
+                                ) : isThreads ? (
+                                  <ThreadsIcon className="w-4 h-4" />
                                 ) : (
                                   <FacebookIcon className="w-4 h-4" />
                                 )}
@@ -2971,6 +3196,8 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                                   {post.accountHandle ||
                                     (isIg
                                       ? socialConfig.instagramHandle
+                                      : isThreads
+                                      ? socialConfig.threadsHandle || '@devinquire'
                                       : socialConfig.facebookPageName)}
                                 </p>
                                 <div className="flex items-center gap-1.5 text-[11px] text-[var(--apple-text-tertiary)]">
@@ -3214,11 +3441,15 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                       className={`w-12 h-12 rounded-2xl text-white flex items-center justify-center mx-auto ${
                         activeChannel === 'instagram' || activeChannel === 'instagram_reel'
                           ? 'bg-gradient-to-tr from-[#F58529] via-[#DD2A7B] to-[#8134AF]'
+                          : activeChannel === 'threads'
+                          ? 'bg-[#111111]'
                           : 'bg-[#1877F2]'
                       }`}
                     >
                       {activeChannel === 'instagram' || activeChannel === 'instagram_reel' ? (
                         <InstagramIcon className="w-6 h-6" />
+                      ) : activeChannel === 'threads' ? (
+                        <ThreadsIcon className="w-6 h-6" />
                       ) : (
                         <FacebookIcon className="w-6 h-6" />
                       )}
@@ -3366,10 +3597,12 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                         'instagram_reel',
                         'facebook',
                         'facebook_reel',
+                        'threads',
                       ] as SocialPlatform[]
                     ).map((plt) => {
                       const checked = socialDraft.platforms.includes(plt);
                       const isIgPlt = plt === 'instagram' || plt === 'instagram_reel';
+                      const isThreadsPlt = plt === 'threads';
                       const isReelPlt = plt === 'instagram_reel' || plt === 'facebook_reel';
                       return (
                         <button
@@ -3397,6 +3630,8 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                             ></i>
                           ) : isIgPlt ? (
                             <InstagramIcon className="w-3.5 h-3.5 text-[#DD2A7B]" />
+                          ) : isThreadsPlt ? (
+                            <ThreadsIcon className="w-3.5 h-3.5" />
                           ) : (
                             <FacebookIcon className="w-3.5 h-3.5 text-[#1877F2]" />
                           )}
@@ -3946,6 +4181,95 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                 </label>
               </div>
 
+              {/* Daily Approval Gate & Approval Email Settings */}
+              <div className="apple-subcard p-4 rounded-[14px] space-y-3 border border-[#FF9500]/25">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-[13px] font-semibold text-[var(--apple-text-primary)]">
+                      Require Daily Admin Approval Before Publishing
+                    </p>
+                    <p className="text-[11px] text-[var(--apple-text-secondary)]">
+                      Triggers 1 approval email every day; posts publish across Blog, IG, FB &amp; Threads only after you approve
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={socialConfig.requireDailyApproval !== false}
+                    onChange={(e) =>
+                      setSocialConfig({
+                        ...socialConfig,
+                        requireDailyApproval: e.target.checked,
+                      })
+                    }
+                    className="w-4 h-4 accent-[#4e45e1]"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[var(--apple-text-secondary)]">
+                      Daily Approval Email Recipient
+                    </label>
+                    <input
+                      type="email"
+                      value={socialConfig.approvalEmail || 'admin@devinquire.com'}
+                      onChange={(e) =>
+                        setSocialConfig({ ...socialConfig, approvalEmail: e.target.value })
+                      }
+                      placeholder="admin@devinquire.com"
+                      className="w-full apple-input px-3 py-2 text-[12.5px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[var(--apple-text-secondary)]">
+                      Daily Approval Email Time (IST)
+                    </label>
+                    <select
+                      value={socialConfig.dailyApprovalSendHourIst ?? 9}
+                      onChange={(e) =>
+                        setSocialConfig({
+                          ...socialConfig,
+                          dailyApprovalSendHourIst: Number(e.target.value),
+                        })
+                      }
+                      className="w-full apple-input px-3 py-2 text-[12.5px]"
+                    >
+                      <option value={8}>8:00 AM IST</option>
+                      <option value={9}>9:00 AM IST (Default)</option>
+                      <option value={10}>10:00 AM IST</option>
+                      <option value={12}>12:00 PM IST</option>
+                      <option value={18}>6:00 PM IST</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div className="apple-subcard p-3.5 rounded-[12px] flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-7 h-7 rounded-lg bg-[#111111] text-white flex items-center justify-center">
+                    <ThreadsIcon className="w-3.5 h-3.5" />
+                  </span>
+                  <div>
+                    <p className="text-[12.5px] font-semibold text-[var(--apple-text-primary)]">
+                      Auto-Populate Threads
+                    </p>
+                    <p className="text-[11px] text-[var(--apple-text-secondary)]">
+                      Create concise 500-char Threads posts from every blog (max 10/day)
+                    </p>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={socialConfig.autoPopulateThreads !== false}
+                  onChange={(e) =>
+                    setSocialConfig({
+                      ...socialConfig,
+                      autoPopulateThreads: e.target.checked,
+                    })
+                  }
+                  className="w-4 h-4 accent-[#111111]"
+                />
+              </div>
+
               <div className="apple-subcard p-3.5 rounded-[12px] flex items-center justify-between">
                 <div>
                   <p className="text-[13px] font-semibold text-[var(--apple-text-primary)]">
@@ -4186,6 +4510,40 @@ const BlogManagement: React.FC<BlogManagementProps> = ({ currentUser }) => {
                         })
                       }
                       placeholder="EAAG…"
+                      className="w-full apple-input px-3 py-2 text-[12.5px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[var(--apple-text-secondary)]">
+                      Threads User ID
+                    </label>
+                    <input
+                      type="text"
+                      value={socialConfig.threadsUserId || ''}
+                      onChange={(e) =>
+                        setSocialConfig({
+                          ...socialConfig,
+                          threadsUserId: e.target.value,
+                        })
+                      }
+                      placeholder="e.g., 261049281938472"
+                      className="w-full apple-input px-3 py-2 text-[12.5px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[var(--apple-text-secondary)]">
+                      Threads Graph Access Token
+                    </label>
+                    <input
+                      type="password"
+                      value={socialConfig.threadsAccessToken || ''}
+                      onChange={(e) =>
+                        setSocialConfig({
+                          ...socialConfig,
+                          threadsAccessToken: e.target.value,
+                        })
+                      }
+                      placeholder="THQ…"
                       className="w-full apple-input px-3 py-2 text-[12.5px]"
                     />
                   </div>

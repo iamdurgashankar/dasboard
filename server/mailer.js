@@ -725,3 +725,180 @@ export async function sendTestAccountEmail(targetEmail = DEFAULT_ADMIN_EMAIL) {
         messageId: info.messageId
     };
 }
+
+/**
+ * Sends the daily publishing approval digest email to the Admin with a 1-click
+ * "Approve & Publish Across All Platforms" button (Blog, Instagram, Facebook, Threads).
+ */
+export async function sendDailyPublishingApprovalEmail({
+    recipientEmail,
+    dayKey,
+    approveUrl,
+    dashboardUrl,
+    counts = {},
+    sampleTitles = [],
+    dailyLimit = 10
+} = {}) {
+    const cfg = await loadAccountMailConfig();
+    const target = String(recipientEmail || cfg.adminEmail || DEFAULT_ADMIN_EMAIL).trim();
+    const studioUrl = `${String(dashboardUrl || cfg.dashboardUrl || 'https://dashboard.devinquire.com').replace(/\/$/, '')}/#/blogs`;
+
+    const igTotal = (Number(counts.instagram) || 0) + (Number(counts.instagram_reel) || 0);
+    const fbTotal = (Number(counts.facebook) || 0) + (Number(counts.facebook_reel) || 0);
+    const thTotal = Number(counts.threads) || 0;
+    const blogDrafts = Number(counts.blogs) || 0;
+
+    const subject = `[Action Required] Approve Today's Publishing Batch (${dayKey}) — Blog, IG, FB & Threads`;
+
+    const titleListHtml =
+        Array.isArray(sampleTitles) && sampleTitles.length > 0
+            ? sampleTitles
+                  .slice(0, 10)
+                  .map(
+                      (t, i) =>
+                          `<li style="margin:0 0 6px;color:#1d1d1f;font-size:13px;line-height:1.45;"><strong>${i + 1}.</strong> ${escapeHtml(t)}</li>`
+                  )
+                  .join('')
+            : '<li style="color:#636366;font-size:13px;">Fresh tech articles &amp; 9:16 Reels queued from Editorial Studio.</li>';
+
+    const htmlBody = `
+<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:24px;background:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#1d1d1f;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:18px;overflow:hidden;border:1px solid #e5e5ea;box-shadow:0 8px 28px rgba(0,0,0,0.06);">
+    <div style="background:linear-gradient(135deg,#4e45e1 0%,#1d1d1f 100%);padding:24px 28px;color:#ffffff;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;opacity:0.85;">DevInquire Editorial Studio • Daily Approval</div>
+      <h1 style="margin:8px 0 0;font-size:21px;font-weight:700;line-height:1.3;">Today's Batch Is Ready to Publish (${escapeHtml(dayKey)})</h1>
+      <p style="margin:8px 0 0;font-size:13px;opacity:0.88;">Up to ${dailyLimit} distinct posts/day per platform — paused until you approve.</p>
+    </div>
+
+    <div style="padding:24px 28px;">
+      <table style="width:100%;border-collapse:separate;border-spacing:8px 0;margin:0 -8px 20px;">
+        <tr>
+          <td style="background:#f5f5f7;border-radius:12px;padding:12px;text-align:center;">
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:#636366;">Blog</div>
+            <div style="font-size:20px;font-weight:700;color:#4e45e1;margin-top:4px;">${blogDrafts}</div>
+          </td>
+          <td style="background:#f5f5f7;border-radius:12px;padding:12px;text-align:center;">
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:#636366;">Instagram</div>
+            <div style="font-size:20px;font-weight:700;color:#DD2A7B;margin-top:4px;">${igTotal}</div>
+          </td>
+          <td style="background:#f5f5f7;border-radius:12px;padding:12px;text-align:center;">
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:#636366;">Facebook</div>
+            <div style="font-size:20px;font-weight:700;color:#1877F2;margin-top:4px;">${fbTotal}</div>
+          </td>
+          <td style="background:#f5f5f7;border-radius:12px;padding:12px;text-align:center;">
+            <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:#636366;">Threads</div>
+            <div style="font-size:20px;font-weight:700;color:#111111;margin-top:4px;">${thTotal}</div>
+          </td>
+        </tr>
+      </table>
+
+      <div style="background:#f9fafb;border:1px solid #e5e5ea;border-radius:12px;padding:16px 18px;margin-bottom:22px;">
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:#636366;margin-bottom:10px;">Queued Articles &amp; Reels Preview</div>
+        <ul style="margin:0;padding-left:18px;">
+          ${titleListHtml}
+        </ul>
+      </div>
+
+      <div style="text-align:center;margin:24px 0 14px;">
+        <a href="${approveUrl}" style="display:inline-block;background:#248A3D;color:#ffffff;text-decoration:none;font-size:14px;font-weight:700;padding:14px 28px;border-radius:12px;box-shadow:0 4px 14px rgba(36,138,61,0.28);">
+          ✓ Approve &amp; Publish Across All Platforms →
+        </a>
+      </div>
+
+      <p style="margin:14px 0 0;text-align:center;font-size:12px;color:#636366;">
+        Or <a href="${studioUrl}" style="color:#4e45e1;font-weight:600;">review &amp; edit in Editorial Studio</a> before approving.
+      </p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    const textBody = [
+        `DevInquire Editorial Studio — Daily Publishing Approval (${dayKey})`,
+        '-----------------------------------------------------------------',
+        `Queued today (max ${dailyLimit}/day per platform):`,
+        `- Website Blog drafts: ${blogDrafts}`,
+        `- Instagram (Posts + Reels): ${igTotal}`,
+        `- Facebook (Posts + Reels): ${fbTotal}`,
+        `- Threads: ${thTotal}`,
+        '',
+        'Upcoming Headlines:',
+        ...(sampleTitles || []).slice(0, 10).map((t, i) => `${i + 1}. ${t}`),
+        '',
+        'Click to approve & start publishing across Blog, Instagram, Facebook & Threads:',
+        approveUrl,
+        '',
+        `Review in Editorial Studio: ${studioUrl}`
+    ].join('\n');
+
+    if (cfg.smtpConfigured) {
+        try {
+            const transporter = createSmtpTransporter(cfg);
+            const info = await transporter.sendMail({
+                from: `"${cfg.fromName}" <${cfg.fromEmail}>`,
+                to: target,
+                replyTo: DEFAULT_ADMIN_EMAIL,
+                subject,
+                html: htmlBody,
+                text: textBody
+            });
+            await recordEmailLog({
+                event: 'daily_publish_approval',
+                to: target,
+                dayKey,
+                channel: 'smtp',
+                status: 'sent',
+                messageId: info.messageId
+            });
+            return { sent: true, channel: 'smtp', recipient: target, messageId: info.messageId };
+        } catch (smtpErr) {
+            console.warn('[Mailer] Daily approval SMTP warning:', smtpErr.message);
+            await recordEmailLog({
+                event: 'daily_publish_approval',
+                to: target,
+                dayKey,
+                channel: 'smtp',
+                status: 'error',
+                error: smtpErr.message
+            });
+        }
+    }
+
+    if (cfg.web3FormsEnabled && cfg.web3FormsKey) {
+        try {
+            const w3Res = await fetch('https://api.web3forms.com/submit', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                body: JSON.stringify({
+                    access_key: cfg.web3FormsKey,
+                    subject,
+                    from_name: 'DevInquire Editorial Studio',
+                    email: DEFAULT_ADMIN_EMAIL,
+                    message: textBody
+                }),
+                signal: AbortSignal.timeout(10000)
+            });
+            const w3Json = await w3Res.json().catch(() => ({}));
+            if (w3Res.ok && w3Json.success) {
+                await recordEmailLog({
+                    event: 'daily_publish_approval',
+                    to: target,
+                    dayKey,
+                    channel: 'web3forms',
+                    status: 'sent'
+                });
+                return { sent: true, channel: 'web3forms', recipient: target };
+            }
+        } catch (w3Err) {
+            console.warn('[Mailer] Daily approval Web3Forms warning:', w3Err.message);
+        }
+    }
+
+    return {
+        sent: false,
+        recipient: target,
+        error: 'SMTP credentials not configured or delivery rejected.'
+    };
+}

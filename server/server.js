@@ -407,6 +407,7 @@ app.get(["/health", "/api/health"], async (req, res) => {
         instagram_reel: 0,
         facebook: 0,
         facebook_reel: 0,
+        threads: 0,
       };
       const byStatus = {};
       for (const r of socGrpRes.rows || []) {

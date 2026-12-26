@@ -43,7 +43,8 @@ export type SocialPlatform =
   | 'instagram'
   | 'facebook'
   | 'instagram_reel'
-  | 'facebook_reel';
+  | 'facebook_reel'
+  | 'threads';
 
 export interface SocialPost {
   id: string;

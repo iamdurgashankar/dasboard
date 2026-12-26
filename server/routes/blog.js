@@ -21,6 +21,7 @@ import {
   extractReelInsights,
   REELS_DIR,
 } from "../reelGenerator.js";
+import { sendDailyPublishingApprovalEmail } from "../mailer.js";
 
 const router = express.Router();
 
@@ -49,6 +50,9 @@ const socialVerifyPaths = ["/social/verify", "/social/verify.php"];
 const socialDisconnectPaths = ["/social/disconnect", "/social/disconnect.php"];
 const reelsGeneratePaths = ["/reels/generate", "/reels/generate.php"];
 const deduplicatePaths = ["/deduplicate", "/deduplicate.php"];
+const socialApprovalStatusPaths = ["/social/approval/status", "/social/approval/status.php"];
+const socialApprovalApprovePaths = ["/social/approval/approve", "/social/approval/approve.php"];
+const socialApprovalEmailPaths = ["/social/approval/send-email", "/social/approval/send-email.php"];
 
 const WORKER_ID = `pid-${process.pid}-${crypto.randomBytes(3).toString("hex")}`;
 const localActiveLocks = new Set();
@@ -113,12 +117,14 @@ const DEFAULT_SOCIAL_CONFIG = {
   autoPopulateFacebook: true,
   autoPopulateInstagramReels: true,
   autoPopulateFacebookReels: true,
+  autoPopulateThreads: true,
   socialPublishFormat: "images_and_reels",
   autoSyncOnBlogUpdate: true,
   autoPopulateDailyDev: true,
   autoPublishOnBlogPublish: true,
   instagramHandle: "@devinquire",
   facebookPageName: "DevInquire",
+  threadsHandle: "@devinquire",
   defaultHashtags: ["DevInquire", "SoftwareEngineering", "TechInsights"],
   ctaTemplate: "Read the full engineering breakdown:",
   defaultSocialImageUrl:
@@ -133,6 +139,8 @@ const DEFAULT_SOCIAL_CONFIG = {
   instagramAccessToken: process.env.INSTAGRAM_ACCESS_TOKEN || "",
   facebookPageId: process.env.FACEBOOK_PAGE_ID || "",
   facebookAccessToken: process.env.FACEBOOK_PAGE_ACCESS_TOKEN || "",
+  threadsUserId: process.env.THREADS_USER_ID || "",
+  threadsAccessToken: process.env.THREADS_ACCESS_TOKEN || "",
   webhookUrl: process.env.SOCIAL_AUTOMATION_WEBHOOK_URL || "",
   connectedPages: [],
   connectedAt: null,
@@ -140,10 +148,22 @@ const DEFAULT_SOCIAL_CONFIG = {
   socialMinIntervalMinutes: 120,
   maxDailySocialPosts: 10,
   dailyQuota10Applied: true,
+  requireDailyApproval: true,
+  approvalEmail: process.env.ADMIN_ALERT_EMAIL || process.env.ADMIN_EMAIL || "admin@devinquire.com",
+  dailyApprovalSendHourIst: 9,
+  approvedDayKey: null,
+  approvedAt: null,
+  approvedBy: null,
+  lastApprovalEmailDayKey: null,
+  lastApprovalEmailSentAt: null,
+  lastApprovalEmailError: null,
+  approvalWorkflow1Applied: true,
   facebookCooldownUntil: null,
   instagramCooldownUntil: null,
+  threadsCooldownUntil: null,
   lastFacebookPublishedAt: null,
   lastInstagramPublishedAt: null,
+  lastThreadsPublishedAt: null,
   lastFacebookKind: "image",
   lastInstagramKind: "image",
   lastSyncAt: null,
@@ -163,6 +183,7 @@ const VALID_SOCIAL_PLATFORMS = new Set([
   "facebook",
   "instagram_reel",
   "facebook_reel",
+  "threads",
 ]);
 
 function isInstagramFamily(plt = "") {
@@ -173,8 +194,30 @@ function isFacebookFamily(plt = "") {
   return plt === "facebook" || plt === "facebook_reel";
 }
 
+function isThreadsFamily(plt = "") {
+  return plt === "threads";
+}
+
 function isReelPlatform(plt = "") {
   return plt === "instagram_reel" || plt === "facebook_reel";
+}
+
+function createDailyApprovalToken(dayKey) {
+  return crypto
+    .createHmac("sha256", OAUTH_STATE_SECRET)
+    .update(`daily-publish-approval:${dayKey}`)
+    .digest("base64url");
+}
+
+function verifyDailyApprovalToken(dayKey, token) {
+  if (!dayKey || !token) return false;
+  const expected = createDailyApprovalToken(String(dayKey));
+  return String(token) === expected;
+}
+
+function isDailyPublishApproved(socialCfg = {}) {
+  if (socialCfg.requireDailyApproval === false) return true;
+  return String(socialCfg.approvedDayKey || "") === getIstDayKey();
 }
 
 // Calendar-day key in Asia/Kolkata (UTC+05:30) for consistent daily 10/platform quotas
@@ -200,7 +243,11 @@ async function countPublishedSocialToday(family) {
     for (const r of res.rows || []) {
       if (r.status !== "published") continue;
       const inFam =
-        family === "instagram" ? isInstagramFamily(r.platform) : isFacebookFamily(r.platform);
+        family === "instagram"
+          ? isInstagramFamily(r.platform)
+          : family === "threads"
+          ? isThreadsFamily(r.platform)
+          : isFacebookFamily(r.platform);
       if (!inFam) continue;
       const parsed = parseSocialRow(r);
       const ts = parsed.publishedAt || r.updated_at || parsed.updatedAt;
@@ -256,6 +303,7 @@ function formatPlatformLabel(plt = "") {
   if (plt === "instagram_reel") return "Instagram Reels";
   if (plt === "facebook_reel") return "Facebook Reels";
   if (plt === "instagram") return "Instagram";
+  if (plt === "threads") return "Threads";
   return "Facebook";
 }
 
@@ -742,6 +790,22 @@ function buildSocialPayloadFromBlog(blog, platform, socialCfg, blogCfg, override
     ]
       .filter(Boolean)
       .join("\n");
+  } else if (platform === "threads") {
+    // Threads enforces a 500-character limit per post
+    const threadTags = hashtags
+      .slice(0, 3)
+      .map((h) => `#${h}`)
+      .join(" ");
+    const lead = (excerpt || plainBody).replace(/\s+/g, " ").trim().slice(0, 210);
+    const parts = [
+      `🧵 ${String(blog.title || "").trim()}`,
+      lead ? `\n${lead}${lead.length >= 210 ? "…" : ""}` : "",
+      `\n🔗 ${articleUrl}`,
+      threadTags ? `\n${threadTags}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    generatedCaption = parts.length > 480 ? `${parts.slice(0, 477)}…` : parts;
   } else if (platform === "instagram") {
     const bodySnippet =
       plainBody && plainBody !== excerpt
@@ -805,6 +869,8 @@ function buildSocialPayloadFromBlog(blog, platform, socialCfg, blogCfg, override
       blog.author_name || blogCfg?.defaultAuthor || "DevInquire Editorial",
     accountHandle: isInstagramFamily(platform)
       ? socialCfg.instagramHandle || "@devinquire"
+      : isThreadsFamily(platform)
+      ? socialCfg.threadsHandle || socialCfg.instagramHandle || "@devinquire"
       : socialCfg.facebookPageName || "DevInquire",
     customEdited: Boolean(overrides.customEdited),
   };
@@ -890,13 +956,22 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
   const hasWebhook = Boolean(socialCfg.webhookUrl && String(socialCfg.webhookUrl).trim());
   const hasFbCreds = Boolean(socialCfg.facebookPageId && socialCfg.facebookAccessToken);
   const hasIgCreds = Boolean(socialCfg.instagramAccountId && socialCfg.instagramAccessToken);
+  const hasThreadsCreds = Boolean(socialCfg.threadsUserId && socialCfg.threadsAccessToken);
   const isIgPlatform = isInstagramFamily(socialPost.platform);
+  const isThreadsPlatform = isThreadsFamily(socialPost.platform);
   const isReel = isReelPlatform(socialPost.platform);
 
-  if (!isIgPlatform && !hasFbCreds && !hasWebhook) {
+  if (isThreadsPlatform && !hasThreadsCreds && !hasWebhook) {
     results.notConfigured = true;
     results.error =
-      "Facebook Page is not connected yet. Click 'Connect IG & FB' to connect your Facebook Page.";
+      "Threads account is not connected yet. Click 'Connect IG, FB & Threads' and add your Threads User ID & Access Token (or Webhook URL).";
+    return results;
+  }
+
+  if (!isIgPlatform && !isThreadsPlatform && !hasFbCreds && !hasWebhook) {
+    results.notConfigured = true;
+    results.error =
+      "Facebook Page is not connected yet. Click 'Connect IG, FB & Threads' to connect your Facebook Page.";
     return results;
   }
 
@@ -904,14 +979,34 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
     results.notConfigured = true;
     results.error = hasFbCreds
       ? "Facebook Page is connected, but no Instagram Business account is linked to this Page. In Facebook Page → Settings → Linked Accounts, link your Instagram Professional account, then reconnect."
-      : "Instagram Business account is not connected yet. Click 'Connect IG & FB' to connect.";
+      : "Instagram Business account is not connected yet. Click 'Connect IG, FB & Threads' to connect.";
+    return results;
+  }
+
+  // Daily Admin Approval Gate: pause automated publishing until Admin approves today's batch
+  if (!options.manualPublish && !isDailyPublishApproved(socialCfg)) {
+    results.deferredToQueue = true;
+    results.awaitingApproval = true;
+    results.queueNote =
+      "Awaiting daily admin approval — click 'Approve & Publish All' in your daily approval email or Editorial Studio.";
     return results;
   }
 
   // Anti-Spam Cooldown & Burst Rate-Limit Pacing Guard for Meta Graph API
-  const cooldownField = isIgPlatform ? "instagramCooldownUntil" : "facebookCooldownUntil";
-  const lastPubField = isIgPlatform ? "lastInstagramPublishedAt" : "lastFacebookPublishedAt";
-  const usingMetaApi = (isIgPlatform && hasIgCreds) || (!isIgPlatform && hasFbCreds);
+  const cooldownField = isIgPlatform
+    ? "instagramCooldownUntil"
+    : isThreadsPlatform
+    ? "threadsCooldownUntil"
+    : "facebookCooldownUntil";
+  const lastPubField = isIgPlatform
+    ? "lastInstagramPublishedAt"
+    : isThreadsPlatform
+    ? "lastThreadsPublishedAt"
+    : "lastFacebookPublishedAt";
+  const usingMetaApi =
+    (isIgPlatform && hasIgCreds) ||
+    (isThreadsPlatform && hasThreadsCreds) ||
+    (!isIgPlatform && !isThreadsPlatform && hasFbCreds);
 
   if (usingMetaApi) {
     const cooldownMs = socialCfg[cooldownField]
@@ -922,21 +1017,24 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
       results.rateLimited = true;
       results.deferredToQueue = true;
       results.queueNote = `Queued — Meta anti-spam cooldown active (${minsLeft}m left). Will auto-publish 1 post every ${
-        Number(socialCfg.socialMinIntervalMinutes) || 30
+        Number(socialCfg.socialMinIntervalMinutes) || 120
       }m once cooldown clears.`;
       return results;
     }
 
     if (!options.manualPublish) {
       const dailyLimit = Math.max(1, Number(socialCfg.maxDailySocialPosts) || 10);
-      const publishedToday = await countPublishedSocialToday(
-        isIgPlatform ? "instagram" : "facebook"
-      );
+      const familyKey = isIgPlatform
+        ? "instagram"
+        : isThreadsPlatform
+        ? "threads"
+        : "facebook";
+      const publishedToday = await countPublishedSocialToday(familyKey);
       if (publishedToday >= dailyLimit) {
         results.deferredToQueue = true;
         results.dailyLimitReached = true;
         results.queueNote = `Daily limit reached (${publishedToday}/${dailyLimit} published today on ${
-          isIgPlatform ? "Instagram" : "Facebook"
+          isIgPlatform ? "Instagram" : isThreadsPlatform ? "Threads" : "Facebook"
         }). Queued automatically for tomorrow.`;
         return results;
       }
@@ -1469,6 +1567,97 @@ async function dispatchToExternalSocial(socialPost, socialCfg, options = {}) {
           containerJson?.error?.message ||
           `Instagram Media API HTTP ${containerRes.status}`;
       }
+    } else if (socialPost.platform === "threads" && hasThreadsCreds) {
+      // Official Meta Threads Graph API v1.0 (IMAGE post with automatic TEXT fallback)
+      const thUserId = encodeURIComponent(socialCfg.threadsUserId);
+      const thBase = `https://graph.threads.net/v1.0/${thUserId}`;
+      const rawText = String(socialPost.caption || socialPost.title || "").trim();
+      const threadsText = rawText.length > 495 ? `${rawText.slice(0, 492)}…` : rawText;
+
+      let creationId = null;
+      let thErr = null;
+      const hasPublicImage =
+        socialPost.imageUrl &&
+        /^https:\/\//i.test(socialPost.imageUrl) &&
+        !socialPost.imageUrl.includes("localhost");
+
+      if (hasPublicImage) {
+        const imgRes = await fetch(`${thBase}/threads`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            media_type: "IMAGE",
+            image_url: socialPost.imageUrl,
+            text: threadsText,
+            access_token: socialCfg.threadsAccessToken,
+          }),
+          signal: AbortSignal.timeout(15000),
+        });
+        const imgJson = await imgRes.json().catch(() => ({}));
+        if (imgRes.ok && imgJson.id) {
+          creationId = imgJson.id;
+        } else {
+          thErr = imgJson?.error?.message;
+        }
+      }
+
+      if (!creationId && (!thErr || !isMetaRateLimitError(thErr))) {
+        const txtRes = await fetch(`${thBase}/threads`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            media_type: "TEXT",
+            text: threadsText,
+            access_token: socialCfg.threadsAccessToken,
+          }),
+          signal: AbortSignal.timeout(15000),
+        });
+        const txtJson = await txtRes.json().catch(() => ({}));
+        if (txtRes.ok && txtJson.id) {
+          creationId = txtJson.id;
+        } else {
+          thErr = txtJson?.error?.message || thErr || `Threads API HTTP ${txtRes.status}`;
+        }
+      }
+
+      if (creationId) {
+        await sleep(2000);
+        const pubRes = await fetch(`${thBase}/threads_publish`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            creation_id: creationId,
+            access_token: socialCfg.threadsAccessToken,
+          }),
+          signal: AbortSignal.timeout(15000),
+        });
+        const pubJson = await pubRes.json().catch(() => ({}));
+        if (pubRes.ok && pubJson.id) {
+          results.dispatched = true;
+          results.deliveryChannel = "meta_graph_api";
+          results.externalPostId = pubJson.id;
+          results.error = null;
+          try {
+            const permRes = await fetch(
+              `https://graph.threads.net/v1.0/${encodeURIComponent(
+                pubJson.id
+              )}?fields=permalink&access_token=${encodeURIComponent(
+                socialCfg.threadsAccessToken
+              )}`,
+              { signal: AbortSignal.timeout(6000) }
+            );
+            const permJson = await permRes.json().catch(() => ({}));
+            if (permJson.permalink) results.externalUrl = permJson.permalink;
+          } catch {
+            // permalink optional
+          }
+        } else {
+          results.error =
+            pubJson?.error?.message || `Threads Publish API HTTP ${pubRes.status}`;
+        }
+      } else {
+        results.error = thErr || "Threads Graph API rejected the post.";
+      }
     }
   } catch (err) {
     results.error = err.message || "Meta Graph API request failed";
@@ -1737,6 +1926,10 @@ async function syncBlogToSocialChannels(blog, socialOptions = {}) {
     socialOptions.enableFacebookReel !== undefined
       ? Boolean(socialOptions.enableFacebookReel)
       : Boolean(socialCfg.autoPopulateFacebookReels !== false) && allowDistinctReel;
+  const doThreads =
+    socialOptions.enableThreads !== undefined
+      ? Boolean(socialOptions.enableThreads)
+      : Boolean(socialCfg.autoPopulateThreads !== false);
 
   const sharedOpts = {
     imageUrl: socialOptions.imageUrl ?? blog.featured_image,
@@ -1792,6 +1985,12 @@ async function syncBlogToSocialChannels(blog, socialOptions = {}) {
       ...sharedOpts,
       queueOnly: Boolean(socialOptions.queueOnly) || (doFacebook && !sharedOpts.skipExternalPublish && blog.status === "published"),
       caption: socialOptions.facebookReelCaption || socialOptions.facebookCaption,
+    });
+  }
+  if (doThreads) {
+    await runChannel("threads", {
+      ...sharedOpts,
+      caption: socialOptions.threadsCaption,
     });
   }
 
@@ -2213,7 +2412,8 @@ async function autoBackfillAndQueueReels() {
     const wantFb = formatAllowsImages && socialCfg.autoPopulateFacebook !== false;
     const wantIgReels = formatAllowsReels && socialCfg.autoPopulateInstagramReels !== false;
     const wantFbReels = formatAllowsReels && socialCfg.autoPopulateFacebookReels !== false;
-    if (!wantIg && !wantFb && !wantIgReels && !wantFbReels) return 0;
+    const wantThreads = socialCfg.autoPopulateThreads !== false;
+    if (!wantIg && !wantFb && !wantIgReels && !wantFbReels && !wantThreads) return 0;
 
     const blogsRes = await db.query(
       `SELECT b.*, COALESCE(b.author_name, u.name, 'DevInquire Editorial') as author_name
@@ -2239,6 +2439,9 @@ async function autoBackfillAndQueueReels() {
     ).length;
     let queuedFbReelsCount = existingRows.filter(
       (r) => r.platform === "facebook_reel" && r.status === "queued"
+    ).length;
+    let queuedThreadsCount = existingRows.filter(
+      (r) => r.platform === "threads" && r.status === "queued"
     ).length;
 
     const autoPubEnabled = socialCfg.autoPublishOnBlogPublish !== false;
@@ -2309,6 +2512,20 @@ async function autoBackfillAndQueueReels() {
           createdCount += 1;
         } catch (e) {
           console.warn("[SOCIAL-BACKFILL] facebook_reel:", blog.id, e.message);
+        }
+      }
+
+      if (wantThreads && !existingKeys.has(`threads:${blog.id}`)) {
+        const shouldAutoQueue = autoPubEnabled && isPubBlog && queuedThreadsCount < 10;
+        try {
+          await upsertSocialPostForBlog(cleanBlog, "threads", {
+            queueOnly: shouldAutoQueue,
+            skipExternalPublish: !shouldAutoQueue,
+          });
+          if (shouldAutoQueue) queuedThreadsCount += 1;
+          createdCount += 1;
+        } catch (e) {
+          console.warn("[SOCIAL-BACKFILL] threads:", blog.id, e.message);
         }
       }
     }
@@ -2406,20 +2623,35 @@ async function processSocialDripQueue() {
   try {
     await ensureSocialPostsTable();
     const socialCfg = await loadSocialConfig();
+    if (!isDailyPublishApproved(socialCfg)) {
+      return;
+    }
     const minGapMins = Math.max(10, Number(socialCfg.socialMinIntervalMinutes) || 120);
     const maxDailyPerPlatform = Math.max(1, Number(socialCfg.maxDailySocialPosts) || 10);
     const todayKey = getIstDayKey();
 
-    for (const plt of ["facebook", "instagram"]) {
+    for (const plt of ["facebook", "instagram", "threads"]) {
       const hasCreds =
         plt === "instagram"
           ? Boolean(socialCfg.instagramAccountId && socialCfg.instagramAccessToken)
+          : plt === "threads"
+          ? Boolean(socialCfg.threadsUserId && socialCfg.threadsAccessToken)
           : Boolean(socialCfg.facebookPageId && socialCfg.facebookAccessToken);
       const hasWebhook = Boolean(socialCfg.webhookUrl && String(socialCfg.webhookUrl).trim());
       if (!hasCreds && !hasWebhook) continue;
 
-      const cooldownField = plt === "instagram" ? "instagramCooldownUntil" : "facebookCooldownUntil";
-      const lastPubField = plt === "instagram" ? "lastInstagramPublishedAt" : "lastFacebookPublishedAt";
+      const cooldownField =
+        plt === "instagram"
+          ? "instagramCooldownUntil"
+          : plt === "threads"
+          ? "threadsCooldownUntil"
+          : "facebookCooldownUntil";
+      const lastPubField =
+        plt === "instagram"
+          ? "lastInstagramPublishedAt"
+          : plt === "threads"
+          ? "lastThreadsPublishedAt"
+          : "lastFacebookPublishedAt";
       const lastKindField = plt === "instagram" ? "lastInstagramKind" : "lastFacebookKind";
 
       const cooldownMs = socialCfg[cooldownField]
@@ -2438,7 +2670,11 @@ async function processSocialDripQueue() {
         "SELECT id, blog_id, platform, title, caption, status, payload, created_at, updated_at FROM social_posts ORDER BY id DESC"
       );
       const familyRows = (allSocRes.rows || []).filter((r) =>
-        plt === "instagram" ? isInstagramFamily(r.platform) : isFacebookFamily(r.platform)
+        plt === "instagram"
+          ? isInstagramFamily(r.platform)
+          : plt === "threads"
+          ? isThreadsFamily(r.platform)
+          : isFacebookFamily(r.platform)
       );
 
       const publishedBlogIds = new Set();
@@ -2719,6 +2955,16 @@ setTimeout(async () => {
         dailyQuota10Applied: true,
       }).catch(() => {});
     }
+    if (!curSoc.approvalWorkflow1Applied) {
+      await saveSocialConfig({
+        autoPopulateThreads: true,
+        threadsHandle: curSoc.threadsHandle || curSoc.instagramHandle || "@devinquire",
+        requireDailyApproval: true,
+        approvalEmail: curSoc.approvalEmail || process.env.ADMIN_ALERT_EMAIL || "admin@devinquire.com",
+        dailyApprovalSendHourIst: 9,
+        approvalWorkflow1Applied: true,
+      }).catch(() => {});
+    }
 
     const gotCleanupLock = await acquireDistributedLock("startup_deduplicate", 60 * 1000);
     if (gotCleanupLock) {
@@ -2741,6 +2987,7 @@ setTimeout(async () => {
     }
     triggerBackgroundReelWorker();
     startDripQueueScheduler();
+    startDailyApprovalEmailScheduler();
     await scheduleAutomationTimer();
   } catch {
     // ignore on startup
@@ -3709,6 +3956,7 @@ router.post(socialPopulateAllPaths, requireMutatingAuth, async (req, res) => {
           enableFacebook: splitFormats ? !assignReel : !reelsOnly,
           enableInstagramReel: splitFormats ? assignReel : Boolean(includeReels || reelsOnly),
           enableFacebookReel: splitFormats ? assignReel : Boolean(includeReels || reelsOnly),
+          enableThreads: !reelsOnly,
           lazyVideo: true,
           forceOverwrite: Boolean(forceOverwrite),
           queueOnly: queueThisBlog,
@@ -3909,6 +4157,7 @@ router.get(socialConfigPaths, requireAuth, async (req, res) => {
         metaAppSecret: "",
         instagramAccessToken: cfg.instagramAccessToken ? "connected" : "",
         facebookAccessToken: cfg.facebookAccessToken ? "connected" : "",
+        threadsAccessToken: cfg.threadsAccessToken ? "connected" : "",
         webhookUrl: cfg.webhookUrl ? "configured" : "",
       });
     }
@@ -3966,6 +4215,29 @@ router.post(socialConfigPaths, requireMutatingAdmin, async (req, res) => {
         body.instagramAccessToken,
         current.instagramAccessToken
       ),
+      threadsUserId: preserveIfBlank(body.threadsUserId, current.threadsUserId),
+      threadsAccessToken: preserveIfBlank(body.threadsAccessToken, current.threadsAccessToken),
+      threadsHandle:
+        body.threadsHandle !== undefined && String(body.threadsHandle).trim() !== ""
+          ? String(body.threadsHandle).trim()
+          : current.threadsHandle || "@devinquire",
+      autoPopulateThreads:
+        body.autoPopulateThreads !== undefined
+          ? Boolean(body.autoPopulateThreads)
+          : current.autoPopulateThreads !== false,
+      requireDailyApproval:
+        body.requireDailyApproval !== undefined
+          ? Boolean(body.requireDailyApproval)
+          : current.requireDailyApproval !== false,
+      approvalEmail:
+        body.approvalEmail && String(body.approvalEmail).trim()
+          ? String(body.approvalEmail).trim().toLowerCase()
+          : current.approvalEmail || "admin@devinquire.com",
+      dailyApprovalSendHourIst: Math.min(
+        23,
+        Math.max(0, Number(body.dailyApprovalSendHourIst ?? current.dailyApprovalSendHourIst ?? 9))
+      ),
+      approvalWorkflow1Applied: true,
       connectedPages:
         Array.isArray(body.connectedPages) && body.connectedPages.length > 0
           ? body.connectedPages
@@ -4382,12 +4654,15 @@ router.post(socialVerifyPaths, requireMutatingAuth, async (req, res) => {
       facebookAccessToken: body.facebookAccessToken || savedCfg.facebookAccessToken,
       instagramAccountId: body.instagramAccountId || savedCfg.instagramAccountId,
       instagramAccessToken: body.instagramAccessToken || savedCfg.instagramAccessToken,
+      threadsUserId: body.threadsUserId || savedCfg.threadsUserId,
+      threadsAccessToken: body.threadsAccessToken || savedCfg.threadsAccessToken,
       webhookUrl: body.webhookUrl !== undefined ? body.webhookUrl : savedCfg.webhookUrl,
     };
 
     const status = {
       facebook: { connected: false, name: null, id: null, followers: null, error: null },
       instagram: { connected: false, username: null, id: null, followers: null, error: null },
+      threads: { connected: false, username: null, id: null, error: null },
       webhook: { configured: Boolean(current.webhookUrl && String(current.webhookUrl).trim()) },
     };
 
@@ -4441,10 +4716,40 @@ router.post(socialVerifyPaths, requireMutatingAuth, async (req, res) => {
       }
     }
 
-    if (status.facebook.connected || status.instagram.connected || status.webhook.configured) {
+    if (current.threadsUserId && current.threadsAccessToken) {
+      try {
+        const thUrl = `https://graph.threads.net/v1.0/${encodeURIComponent(
+          current.threadsUserId
+        )}?fields=id,username,name&access_token=${encodeURIComponent(
+          current.threadsAccessToken
+        )}`;
+        const thRes = await fetch(thUrl, { signal: AbortSignal.timeout(8000) });
+        const thJson = await thRes.json().catch(() => ({}));
+        if (thRes.ok && thJson.id) {
+          status.threads = {
+            connected: true,
+            username: thJson.username ? `@${thJson.username}` : current.threadsHandle,
+            id: thJson.id,
+            error: null,
+          };
+        } else {
+          status.threads.error = thJson?.error?.message || `HTTP ${thRes.status}`;
+        }
+      } catch (err) {
+        status.threads.error = err.message;
+      }
+    }
+
+    if (
+      status.facebook.connected ||
+      status.instagram.connected ||
+      status.threads.connected ||
+      status.webhook.configured
+    ) {
       await saveSocialConfig({
         facebookPageName: status.facebook.name || current.facebookPageName,
         instagramHandle: status.instagram.username || current.instagramHandle,
+        threadsHandle: status.threads.username || current.threadsHandle,
         lastVerifiedAt: new Date().toISOString(),
       });
     }
@@ -4452,6 +4757,7 @@ router.post(socialVerifyPaths, requireMutatingAuth, async (req, res) => {
     const parts = [];
     if (status.facebook.connected) parts.push(`FB Page "${status.facebook.name}" verified`);
     if (status.instagram.connected) parts.push(`IG ${status.instagram.username} verified`);
+    if (status.threads.connected) parts.push(`Threads ${status.threads.username} verified`);
     if (status.webhook.configured) parts.push("Webhook active");
 
     if (parts.length === 0) {
@@ -4479,6 +4785,8 @@ router.post(socialDisconnectPaths, requireMutatingAdmin, async (req, res) => {
       instagramAccessToken: "",
       facebookPageId: "",
       facebookAccessToken: "",
+      threadsUserId: "",
+      threadsAccessToken: "",
       connectedPages: [],
       connectedAt: null,
       lastVerifiedAt: null,
@@ -4487,6 +4795,336 @@ router.post(socialDisconnectPaths, requireMutatingAdmin, async (req, res) => {
     return sendJsonResponse(res, "success", "Disconnected Facebook Page and Instagram account.", cleared);
   } catch (err) {
     return sendJsonResponse(res, "error", "Failed to disconnect social accounts.", null, 500);
+  }
+});
+
+/* ============================================================
+ *  Daily Publishing Approval Workflow & Everyday Approval Email
+ * ============================================================ */
+
+async function buildDailyApprovalSummary() {
+  await ensureSocialPostsTable();
+  const socialCfg = await loadSocialConfig();
+  const todayKey = getIstDayKey();
+  const dailyLimit = Math.max(1, Number(socialCfg.maxDailySocialPosts) || 10);
+
+  const socRes = await db.query(
+    "SELECT id, blog_id, platform, title, status, payload, updated_at FROM social_posts ORDER BY id DESC LIMIT 400"
+  );
+  const rows = socRes.rows || [];
+  const pendingCounts = {
+    blogs: 0,
+    instagram: 0,
+    instagram_reel: 0,
+    facebook: 0,
+    facebook_reel: 0,
+    threads: 0,
+  };
+  const publishedToday = {
+    instagram: 0,
+    facebook: 0,
+    threads: 0,
+  };
+  const sampleTitles = [];
+  const seenTitleKeys = new Set();
+
+  for (const r of rows) {
+    const plt = String(r.platform || "").toLowerCase();
+    if (r.status === "queued") {
+      if (plt in pendingCounts) pendingCounts[plt] += 1;
+      const cleanT = String(r.title || "").trim();
+      const key = cleanT.toLowerCase();
+      if (cleanT && !seenTitleKeys.has(key) && sampleTitles.length < 10) {
+        seenTitleKeys.add(key);
+        sampleTitles.push(cleanT);
+      }
+    } else if (r.status === "published") {
+      const parsed = parseSocialRow(r);
+      const ts = parsed.publishedAt || r.updated_at || parsed.updatedAt;
+      if (ts && getIstDayKey(ts) === todayKey) {
+        if (isInstagramFamily(plt)) publishedToday.instagram += 1;
+        else if (isThreadsFamily(plt)) publishedToday.threads += 1;
+        else if (isFacebookFamily(plt)) publishedToday.facebook += 1;
+      }
+    }
+  }
+
+  try {
+    const draftBlogsRes = await db.query(
+      "SELECT id, title, status FROM blog_posts WHERE status = 'draft' ORDER BY id DESC LIMIT 20"
+    );
+    pendingCounts.blogs = (draftBlogsRes.rows || []).length;
+    for (const b of draftBlogsRes.rows || []) {
+      const t = String(b.title || "").trim();
+      if (t && !seenTitleKeys.has(t.toLowerCase()) && sampleTitles.length < 10) {
+        seenTitleKeys.add(t.toLowerCase());
+        sampleTitles.push(t);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return {
+    todayKey,
+    dailyLimit,
+    requireDailyApproval: socialCfg.requireDailyApproval !== false,
+    isApprovedToday: isDailyPublishApproved(socialCfg),
+    approvedDayKey: socialCfg.approvedDayKey || null,
+    approvedAt: socialCfg.approvedAt || null,
+    approvedBy: socialCfg.approvedBy || null,
+    approvalEmail: socialCfg.approvalEmail || "admin@devinquire.com",
+    dailyApprovalSendHourIst: Number(socialCfg.dailyApprovalSendHourIst ?? 9),
+    lastApprovalEmailDayKey: socialCfg.lastApprovalEmailDayKey || null,
+    lastApprovalEmailSentAt: socialCfg.lastApprovalEmailSentAt || null,
+    lastApprovalEmailError: socialCfg.lastApprovalEmailError || null,
+    pendingCounts,
+    publishedToday,
+    sampleTitles,
+  };
+}
+
+async function approveTodayPublishingBatch(approvedBy = "Admin") {
+  const todayKey = getIstDayKey();
+  const nowIso = new Date().toISOString();
+
+  await saveSocialConfig({
+    approvedDayKey: todayKey,
+    approvedAt: nowIso,
+    approvedBy: String(approvedBy || "Admin"),
+  });
+
+  // Publish any pending draft blogs (up to daily cap) and sync main website
+  let publishedBlogsCount = 0;
+  try {
+    const autoCfg = await loadAutomationConfig();
+    const dailyBlogCap = Math.max(1, Number(autoCfg.maxDailyBlogs) || 10);
+    const draftRes = await db.query(
+      "SELECT id FROM blog_posts WHERE status = 'draft' ORDER BY id DESC LIMIT 10"
+    );
+    for (const row of (draftRes.rows || []).slice(0, dailyBlogCap)) {
+      await db.query("UPDATE blog_posts SET status = 'published' WHERE id = $1", [row.id]).catch(() => {});
+      publishedBlogsCount += 1;
+    }
+    if (publishedBlogsCount > 0) {
+      await triggerMainSiteSync().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+
+  // Trigger drip-queue publishing immediately across Facebook, Instagram, and Threads
+  setImmediate(() => {
+    processSocialDripQueue().catch(() => {});
+  });
+
+  await createNotification(
+    null,
+    "success",
+    "Daily Publishing Approved",
+    `Approved by ${approvedBy} for ${todayKey}. Publishing active across Blog, Instagram, Facebook & Threads (up to 10/day each).`,
+    "/blogs"
+  ).catch(() => {});
+
+  const summary = await buildDailyApprovalSummary();
+  return { ...summary, publishedBlogsCount };
+}
+
+async function triggerDailyApprovalEmail({ force = false, origin = null } = {}) {
+  const summary = await buildDailyApprovalSummary();
+  if (!force && summary.isApprovedToday) {
+    return { sent: false, skipped: true, reason: "Already approved today." };
+  }
+  if (!force && summary.lastApprovalEmailDayKey === summary.todayKey) {
+    return { sent: false, skipped: true, reason: "Daily approval email already sent today." };
+  }
+
+  const baseUrl = String(
+    origin || process.env.DASHBOARD_PUBLIC_URL || "https://dashboard.devinquire.com"
+  ).replace(/\/$/, "");
+  const token = createDailyApprovalToken(summary.todayKey);
+  const approveUrl = `${baseUrl}/api/blog/social/approval/approve?day=${encodeURIComponent(
+    summary.todayKey
+  )}&token=${encodeURIComponent(token)}`;
+
+  const result = await sendDailyPublishingApprovalEmail({
+    recipientEmail: summary.approvalEmail,
+    dayKey: summary.todayKey,
+    approveUrl,
+    dashboardUrl: baseUrl,
+    counts: summary.pendingCounts,
+    sampleTitles: summary.sampleTitles,
+    dailyLimit: summary.dailyLimit,
+  });
+
+  if (result.sent) {
+    await saveSocialConfig({
+      lastApprovalEmailDayKey: summary.todayKey,
+      lastApprovalEmailSentAt: new Date().toISOString(),
+      lastApprovalEmailError: null,
+    });
+  } else {
+    await saveSocialConfig({
+      lastApprovalEmailError: result.error || "Email dispatch failed.",
+    });
+  }
+
+  return { ...result, dayKey: summary.todayKey, approveUrl };
+}
+
+let dailyApprovalEmailTimer = null;
+
+function startDailyApprovalEmailScheduler() {
+  if (dailyApprovalEmailTimer) clearInterval(dailyApprovalEmailTimer);
+
+  const checkDailyEmail = async () => {
+    const gotLock = await acquireDistributedLock("daily_approval_email", 3 * 60 * 1000);
+    if (!gotLock) return;
+    try {
+      const socialCfg = await loadSocialConfig();
+      if (socialCfg.requireDailyApproval === false) return;
+      const todayKey = getIstDayKey();
+      if (socialCfg.approvedDayKey === todayKey) return;
+      if (socialCfg.lastApprovalEmailDayKey === todayKey) return;
+
+      const istNow = new Date(Date.now() + 330 * 60 * 1000);
+      const istHour = istNow.getUTCHours();
+      const targetHour = Number(socialCfg.dailyApprovalSendHourIst ?? 9);
+      if (istHour < targetHour) return;
+
+      await triggerDailyApprovalEmail({ force: false });
+    } catch (err) {
+      console.warn("[DAILY-APPROVAL-EMAIL] Scheduler warning:", err.message);
+    } finally {
+      await releaseDistributedLock("daily_approval_email");
+    }
+  };
+
+  dailyApprovalEmailTimer = setInterval(checkDailyEmail, 10 * 60 * 1000);
+  setTimeout(checkDailyEmail, 25 * 1000);
+}
+
+// Get Daily Approval Status
+router.get(socialApprovalStatusPaths, requireAuth, async (req, res) => {
+  try {
+    const summary = await buildDailyApprovalSummary();
+    return sendJsonResponse(res, "success", "Daily approval status retrieved.", summary);
+  } catch (err) {
+    console.error("Approval Status Error:", err);
+    return sendJsonResponse(res, "error", "Failed to load approval status.", null, 500);
+  }
+});
+
+// Approve & Publish Today's Batch (Dashboard Admin Button)
+router.post(socialApprovalApprovePaths, requireMutatingAdmin, async (req, res) => {
+  try {
+    const approver = req.session?.user_email || req.user?.email || "Admin";
+    const summary = await approveTodayPublishingBatch(approver);
+    return sendJsonResponse(
+      res,
+      "success",
+      `Approved for ${summary.todayKey}! Publishing started across Blog, Instagram, Facebook & Threads (up to ${summary.dailyLimit}/day per platform).`,
+      summary
+    );
+  } catch (err) {
+    console.error("Approval Approve Error:", err);
+    return sendJsonResponse(res, "error", "Failed to approve publishing batch.", null, 500);
+  }
+});
+
+// Send / Resend Daily Approval Email Immediately (Admin)
+router.post(socialApprovalEmailPaths, requireMutatingAdmin, async (req, res) => {
+  try {
+    const origin = `${req.protocol}://${req.get("host")}`;
+    const result = await triggerDailyApprovalEmail({ force: true, origin });
+    if (!result.sent) {
+      return sendJsonResponse(
+        res,
+        "error",
+        result.error || "Could not send approval email — check SMTP settings in Access & Users.",
+        result,
+        400
+      );
+    }
+    return sendJsonResponse(
+      res,
+      "success",
+      `Daily approval email sent to ${result.recipient} (${result.channel})!`,
+      result
+    );
+  } catch (err) {
+    console.error("Send Approval Email Error:", err);
+    return sendJsonResponse(res, "error", "Failed to send daily approval email.", null, 500);
+  }
+});
+
+// 1-Click Approval Endpoint Opened From the Daily Email Button
+router.get(socialApprovalApprovePaths, async (req, res) => {
+  const day = String(req.query?.day || "").trim();
+  const token = String(req.query?.token || "").trim();
+  const todayKey = getIstDayKey();
+  const dashboardBase = String(
+    process.env.DASHBOARD_PUBLIC_URL || `${req.protocol}://${req.get("host")}`
+  ).replace(/\/$/, "");
+  const studioLink = `${dashboardBase}/#/blogs`;
+
+  const renderHtml = (ok, heading, bodyText) => {
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    return res.status(ok ? 200 : 400).send(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DevInquire — Daily Publishing Approval</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f1117; color: #fff; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 24px; }
+    .card { max-width: 460px; background: #1c1e26; border: 1px solid rgba(255,255,255,0.1); border-radius: 20px; padding: 30px; text-align: center; }
+    .badge { display: inline-block; padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 700; background: ${ok ? "rgba(40,205,65,0.16)" : "rgba(255,59,48,0.16)"}; color: ${ok ? "#30D158" : "#FF453A"}; margin-bottom: 14px; }
+    h2 { margin: 0 0 10px; font-size: 20px; }
+    p { margin: 0 0 22px; font-size: 14px; color: #b4bac8; line-height: 1.55; }
+    .btn { display: inline-block; background: #4e45e1; color: #fff; text-decoration: none; border-radius: 12px; padding: 12px 24px; font-size: 14px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${ok ? "✓ Approved & Publishing" : "Link Invalid or Expired"}</div>
+    <h2>${heading}</h2>
+    <p>${bodyText}</p>
+    <a class="btn" href="${studioLink}">Open Editorial Studio →</a>
+  </div>
+</body>
+</html>`);
+  };
+
+  if (!day || !token || !verifyDailyApprovalToken(day, token)) {
+    return renderHtml(
+      false,
+      "Approval Link Invalid",
+      "This approval link is invalid or tampered. Open Editorial Studio to approve today's publishing batch."
+    );
+  }
+
+  if (day !== todayKey) {
+    return renderHtml(
+      false,
+      "Approval Link Expired",
+      `This link was for ${day}, while today is ${todayKey}. Use today's approval email or approve directly in Editorial Studio.`
+    );
+  }
+
+  try {
+    const summary = await approveTodayPublishingBatch("Email 1-Click Approval");
+    return renderHtml(
+      true,
+      `Today's Publishing Approved (${todayKey})`,
+      `Publishing is now active across Website Blog, Instagram, Facebook & Threads (up to ${summary.dailyLimit}/day per platform, spaced smoothly with distinct Blog Posts & Reels).`
+    );
+  } catch (err) {
+    return renderHtml(
+      false,
+      "Could Not Process Approval",
+      err.message || "Unexpected server error."
+    );
   }
 });
 

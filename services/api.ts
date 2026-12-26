@@ -839,7 +839,7 @@ export const api = {
         saveAutomationConfig: (data: any) => api.fetch('/blog/automation/config', { method: 'POST', body: JSON.stringify(data) }),
         runAutomationNow: (options?: { maxPerRun?: number; autoPublish?: boolean; categoryOverride?: string; autoPopulateSocial?: boolean }) =>
             api.fetch('/blog/automation/run', { method: 'POST', body: JSON.stringify(options || {}) }),
-        listSocial: (platform?: 'instagram' | 'facebook' | 'instagram_reel' | 'facebook_reel') =>
+        listSocial: (platform?: 'instagram' | 'facebook' | 'instagram_reel' | 'facebook_reel' | 'threads') =>
             api.fetch(platform ? `/blog/social/list?platform=${platform}` : '/blog/social/list'),
         saveSocial: (data: any) => api.fetch('/blog/social/save', { method: 'POST', body: JSON.stringify(data) }),
         publishSocial: (id: string) => api.fetch('/blog/social/publish', { method: 'POST', body: JSON.stringify({ id }) }),
@@ -880,6 +880,11 @@ export const api = {
             api.fetch('/blog/social/verify', { method: 'POST', body: JSON.stringify(data || {}) }),
         disconnectSocialAccounts: () =>
             api.fetch('/blog/social/disconnect', { method: 'POST', body: JSON.stringify({}) }),
+        getApprovalStatus: () => api.fetch('/blog/social/approval/status'),
+        approveTodayBatch: () =>
+            api.fetch('/blog/social/approval/approve', { method: 'POST', body: JSON.stringify({}) }),
+        sendDailyApprovalEmail: () =>
+            api.fetch('/blog/social/approval/send-email', { method: 'POST', body: JSON.stringify({}) }),
         deduplicatePosts: () =>
             api.fetch('/blog/deduplicate', { method: 'POST', body: JSON.stringify({}) })
     },
