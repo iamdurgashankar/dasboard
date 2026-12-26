@@ -2034,6 +2034,143 @@ function mapDailyDevCategory(tags = [], title = "", availableCategories = []) {
   return pick("Engineering") || cats[0];
 }
 
+/**
+ * Rewrites a trending engineering topic into an original, SEO-safe DevInquire
+ * engineering breakdown (600-850 words, structured H2 sections, 145-158 char meta excerpt)
+ * to satisfy Google's Helpful Content guidelines and avoid thin/duplicate content penalties.
+ */
+async function enrichArticleForSeo({
+  title,
+  summary,
+  sourceName,
+  sourceUrl,
+  category,
+  tags = [],
+}) {
+  const cleanSummary = String(summary || "").trim();
+  const tagList = Array.isArray(tags) ? tags.slice(0, 6) : [];
+  const topicLine = tagList.length > 0 ? tagList.map((t) => `#${t}`).join(" ") : "#SoftwareEngineering #DevInquire";
+  const attributionLine = sourceUrl
+    ? `*Inspired by industry coverage from [${sourceName}](${sourceUrl}). Analysis and architecture guidance written by DevInquire Editorial.*`
+    : `*Analysis and architecture guidance written by DevInquire Editorial.*`;
+
+  const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+  if (apiKey) {
+    try {
+      const prompt = `You are a Principal Software Engineer & Technical SEO Editor at DevInquire (https://devinquire.com).
+Write an ORIGINAL, authoritative 650-850 word engineering analysis blog post inspired by the trending topic below.
+DO NOT copy or paraphrase the source verbatim — provide independent architectural context, real-world production trade-offs, and actionable engineering advice so the article delivers genuine original value for Google Search readers.
+
+Topic: ${title}
+Category: ${category}
+Brief Context: ${cleanSummary}
+Keywords: ${tagList.join(", ") || category}
+
+Return ONLY valid JSON with these keys:
+- "excerpt": A compelling SEO meta description (135-155 characters, no quotes).
+- "content": Complete Markdown article using clear H2 sections (## Executive Summary, ## Technical Deep-Dive, ## Production Trade-Offs & Architecture, ## Practical Implementation Checklist, ## Key Takeaways) with bullet points and concrete engineering insight. Do not repeat the H1 title.`;
+
+      const model = "gemini-2.5-flash";
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+          apiKey
+        )}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: "application/json",
+              temperature: 0.65,
+            },
+          }),
+          signal: AbortSignal.timeout(18000),
+        }
+      );
+
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        let rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        const fenced = rawText.trim().match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+        if (fenced) rawText = fenced[1];
+        const parsed = JSON.parse(rawText.trim());
+        if (parsed?.content && String(parsed.content).trim().length >= 600) {
+          const seoExcerpt = String(parsed.excerpt || cleanSummary)
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 158);
+          const fullContent = [
+            String(parsed.content).trim(),
+            "",
+            "---",
+            `Need help implementing **${category}** solutions in production? [Talk to DevInquire Engineering](https://devinquire.com/contact).`,
+            "",
+            attributionLine,
+            `**Topics:** ${topicLine}`,
+          ].join("\n");
+          const wordCount = fullContent.split(/\s+/).filter(Boolean).length;
+          return {
+            excerpt: seoExcerpt,
+            content: fullContent,
+            readTime: Math.max(4, Math.min(12, Math.ceil(wordCount / 200))),
+            seoEnriched: true,
+          };
+        }
+      }
+    } catch (aiErr) {
+      console.warn("[SEO-ENRICH] Gemini fallback used:", aiErr.message);
+    }
+  }
+
+  // Structured original DevInquire engineering fallback (avoids thin 3-line scraped posts)
+  const seoExcerpt = (
+    cleanSummary ||
+    `DevInquire engineering analysis of ${title}: architecture trade-offs, production readiness, and implementation guidance.`
+  )
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 158);
+
+  const fallbackContent = [
+    `## Executive Summary`,
+    ``,
+    cleanSummary || `${title} highlights an important shift in modern ${category.toLowerCase()} workflows.`,
+    ``,
+    `For engineering teams building production systems, evaluating developments like **${title}** goes beyond surface-level benchmarks. Understanding operational overhead, reliability boundaries, and long-term maintainability determines whether an adoption accelerates delivery or introduces hidden complexity.`,
+    ``,
+    `## Why This Matters for Engineering Teams`,
+    ``,
+    `- **Architectural Clarity:** Adopting new patterns in **${category}** requires clear service boundaries, predictable failure modes, and observable metrics from day one.`,
+    `- **Performance vs. Operational Cost:** Always measure tail latency, memory footprint, and team onboarding overhead before rolling changes across critical production paths.`,
+    `- **Security & Governance:** Enforce least-privilege access, automated CI/CD verification, and dependency auditing whenever introducing new tooling or runtimes.`,
+    ``,
+    `## Practical Evaluation Checklist`,
+    ``,
+    `1. **Start with a Scoped Pilot:** Validate the approach on a non-critical service with clear before-and-after latency, error-rate, and cost baselines.`,
+    `2. **Verify Observability:** Ensure structured logging, distributed tracing, and alerting work seamlessly before production cutover.`,
+    `3. **Plan Rollback Paths:** Keep feature flags or canary routing in place so teams can revert safely with zero downtime.`,
+    ``,
+    `## Key Takeaways`,
+    ``,
+    `Staying ahead in **${category}** means balancing innovation with disciplined engineering execution. Teams that pair structured evaluation with strong observability consistently ship faster and more reliably.`,
+    ``,
+    `---`,
+    `Building scalable **${category}** systems? [Connect with DevInquire Engineering](https://devinquire.com/contact) for architecture reviews and delivery support.`,
+    ``,
+    attributionLine,
+    `**Topics:** ${topicLine}`,
+  ].join("\n");
+
+  const wordCount = fallbackContent.split(/\s+/).filter(Boolean).length;
+  return {
+    excerpt: seoExcerpt,
+    content: fallbackContent,
+    readTime: Math.max(3, Math.min(8, Math.ceil(wordCount / 200))),
+    seoEnriched: false,
+  };
+}
+
 async function runDailyDevAutomation({
   maxPerRun = 10,
   autoPublish = true,
@@ -2164,23 +2301,24 @@ async function runDailyDevAutomation({
         : mapDailyDevCategory(tags, cleanTitle, availableCategories);
 
     const sourceName = node.source?.name || "daily.dev";
-    const summary = String(node.summary || "").trim() || `Latest engineering coverage from ${sourceName} via daily.dev.`;
-    const excerpt = summary.length > 220 ? `${summary.slice(0, 217)}...` : summary;
-    const content = [
-      `## Overview`,
-      ``,
+    const summary = String(node.summary || "").trim() || `Latest engineering coverage from ${sourceName}.`;
+    const enriched = await enrichArticleForSeo({
+      title: cleanTitle,
       summary,
-      ``,
-      node.url ? `**Original Source:** [${sourceName}](${node.url})` : `**Source:** ${sourceName}`,
-      tags.length > 0 ? `\n**Topics:** ${tags.map((t) => `#${t}`).join(" ")}` : "",
-    ]
-      .filter((line) => line !== undefined)
-      .join("\n");
+      sourceName,
+      sourceUrl: node.url || "",
+      category: resolvedCategory,
+      tags,
+    });
+    const excerpt = enriched.excerpt;
+    const content = enriched.content;
 
-    const status = autoPublish ? "published" : "draft";
-    const authorName = `${sourceName} (via daily.dev)`;
+    // Respect Daily Admin Approval Gate: hold new automated blogs as draft until today's batch is approved
+    const canPublishLiveToday = autoPublish && isDailyPublishApproved(socialCfg);
+    const status = canPublishLiveToday ? "published" : "draft";
+    const authorName = "DevInquire Editorial";
     const tagsJson = JSON.stringify(tags);
-    const readTime = Math.max(2, Math.min(8, Math.ceil(summary.split(/\s+/).length / 45)));
+    const readTime = enriched.readTime;
 
     let postId = null;
     try {
