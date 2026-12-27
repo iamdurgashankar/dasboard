@@ -3,6 +3,7 @@
  * Exposes public endpoints that do not require admin authentication.
  */
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import nodemailer from 'nodemailer';
@@ -1130,6 +1131,203 @@ router.get('/reels/:filename', async (req, res) => {
         console.error('Reel Stream Error:', err);
         return res.status(500).json({ status: 'error', message: 'Failed to stream reel video.' });
     }
+});
+
+// ============================================================
+// Public Razorpay Checkout Bridge (Fallback when main site is static)
+// ============================================================
+const RZP_PLANS = {
+    consultation: {
+        id: 'consultation',
+        label: '1:1 Technical Consultation',
+        shortLabel: 'Consultation',
+        amountRupees: 399,
+        amountPaise: 39900,
+        currency: 'INR',
+        displayPrice: '₹399/-',
+        description:
+            'Dedicated 45-minute 1-on-1 architecture review, tech-stack roadmap, and strategy consultation with DevInquire senior engineers.'
+    },
+    service_confirmation: {
+        id: 'service_confirmation',
+        label: 'Service Booking Confirmation',
+        shortLabel: 'Service Confirmation',
+        amountRupees: 99,
+        amountPaise: 9900,
+        currency: 'INR',
+        displayPrice: '₹99/-',
+        description:
+            'Priority service slot confirmation and immediate onboarding initiation with the DevInquire engineering studio.'
+    }
+};
+
+function getRazorpayCreds() {
+    const rzpCfg = db.getSettings('razorpay_config') || {};
+    const keyId = String(process.env.RAZORPAY_KEY_ID || rzpCfg.keyId || '').trim();
+    const keySecret = String(process.env.RAZORPAY_KEY_SECRET || rzpCfg.keySecret || '').trim();
+    return { keyId, keySecret };
+}
+
+router.get('/payment/plans', (req, res) => {
+    const { keyId, keySecret } = getRazorpayCreds();
+    const configured = Boolean(keyId && keySecret);
+    return res.json({
+        success: true,
+        gateway: 'razorpay',
+        razorpayConfigured: configured,
+        keyId: configured ? keyId : null,
+        mode: configured ? 'razorpay_checkout' : 'not_configured',
+        currency: 'INR',
+        plans: Object.values(RZP_PLANS)
+    });
+});
+
+router.post('/payment/create-order', async (req, res) => {
+    const body = req.body || {};
+    const { keyId, keySecret } = getRazorpayCreds();
+    if (!keyId || !keySecret) {
+        return res.status(503).json({
+            success: false,
+            code: 'RAZORPAY_NOT_CONFIGURED',
+            message:
+                'Razorpay payment gateway is not configured yet. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Hostinger environment variables.'
+        });
+    }
+
+    const plan = RZP_PLANS[body.planType] || RZP_PLANS.consultation;
+    const amount = body.amount !== undefined ? Number(body.amount) : plan.amountPaise;
+    if (!Number.isInteger(amount) || amount < 100) {
+        return res.status(400).json({
+            success: false,
+            message: 'Amount must be an integer of at least 100 paise (₹1.00).'
+        });
+    }
+
+    const currency = String(body.currency || 'INR').trim().toUpperCase();
+    const receipt = String(
+        body.receipt || `di_${plan.id === 'consultation' ? 'con' : 'svc'}_${Date.now()}`
+    ).slice(0, 40);
+
+    try {
+        const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+        const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+            method: 'POST',
+            headers: {
+                Authorization: `Basic ${authHeader}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                amount,
+                currency,
+                receipt,
+                notes: {
+                    inquiry_id: body.inquiryId ? String(body.inquiryId) : '',
+                    plan_type: plan.id,
+                    service_name: String(body.service || '').slice(0, 200),
+                    customer_name: String(body.name || 'Client').slice(0, 100),
+                    customer_email: String(body.email || '').slice(0, 200),
+                    customer_phone: String(body.phone || '').slice(0, 30),
+                    company: String(body.company || '').slice(0, 200)
+                }
+            })
+        });
+        const order = await rzpRes.json().catch(() => null);
+        if (!rzpRes.ok || !order?.id) {
+            return res.status(rzpRes.status === 401 ? 401 : 500).json({
+                success: false,
+                message: order?.error?.description || 'Failed to create Razorpay order.'
+            });
+        }
+
+        return res.json({
+            success: true,
+            mode: 'razorpay_checkout',
+            keyId,
+            order_id: order.id,
+            orderId: order.id,
+            amount: order.amount,
+            currency: order.currency,
+            planType: plan.id,
+            planLabel: plan.label,
+            description:
+                plan.id === 'service_confirmation' && body.service
+                    ? `${plan.label} — ${body.service}`
+                    : plan.label,
+            prefill: {
+                name: String(body.name || '').trim(),
+                email: String(body.email || '').trim(),
+                contact: String(body.phone || '').trim()
+            }
+        });
+    } catch (err) {
+        console.error('Dashboard Razorpay create-order error:', err.message);
+        return res.status(500).json({
+            success: false,
+            message: 'Unable to initialize Razorpay order.'
+        });
+    }
+});
+
+router.post('/payment/verify-payment', async (req, res) => {
+    const body = req.body || {};
+    const orderId = String(body.razorpay_order_id || '').trim();
+    const paymentId = String(body.razorpay_payment_id || '').trim();
+    const signature = String(body.razorpay_signature || '').trim();
+    const planHint = String(body.planType || 'consultation').trim();
+
+    if (!orderId || !paymentId || !signature) {
+        return res.status(400).json({
+            success: false,
+            message:
+                'Missing Razorpay verification fields (razorpay_order_id, razorpay_payment_id, razorpay_signature).'
+        });
+    }
+
+    const { keySecret } = getRazorpayCreds();
+    if (!keySecret) {
+        return res.status(503).json({
+            success: false,
+            message: 'Razorpay key secret is not configured on the server.'
+        });
+    }
+
+    const expected = crypto
+        .createHmac('sha256', keySecret)
+        .update(`${orderId}|${paymentId}`)
+        .digest('hex');
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(signature, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.status(400).json({
+            success: false,
+            message: 'Invalid Razorpay payment signature. Verification rejected.'
+        });
+    }
+
+    const plan = RZP_PLANS[planHint] || RZP_PLANS.consultation;
+    const formData = body.formData || {};
+
+    return res.json({
+        success: true,
+        data: {
+            orderId,
+            paymentId,
+            transactionId: paymentId,
+            inquiryId: body.inquiryId || formData.inquiryId || null,
+            paymentStatus: 'paid',
+            isPaid: true,
+            planType: plan.id,
+            planLabel: plan.label,
+            serviceName: formData.service || null,
+            amountRupees: plan.amountRupees,
+            currency: 'INR',
+            customerName: formData.name || 'Client',
+            customerEmail: formData.email || '',
+            customerPhone: formData.phone || null,
+            company: formData.company || null,
+            paidAt: new Date().toISOString()
+        }
+    });
 });
 
 export default router;
