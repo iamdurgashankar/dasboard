@@ -526,7 +526,7 @@ const ContactSubmissions: React.FC<ContactSubmissionsProps> = ({ currentUser }) 
             <span>Pending {amt ? `₹${amt}/-` : ''}</span>
           </span>
           <p className="text-[10.5px] text-[var(--apple-text-tertiary)] truncate max-w-[150px]">
-            Stripe Checkout Initiated
+            Razorpay Checkout Initiated
           </p>
         </div>
       );
@@ -587,7 +587,7 @@ const ContactSubmissions: React.FC<ContactSubmissionsProps> = ({ currentUser }) 
             Client Inquiries
           </h1>
           <p className="text-[14px] text-[var(--apple-text-secondary)] mt-0.5 max-w-2xl">
-            View all form submissions from <strong>devinquire.com</strong> (Contact, Services, Product Demos, Newsletter) along with live Stripe pre-booking payment confirmations.
+            View all form submissions from <strong>devinquire.com</strong> (Contact, Services, Product Demos, Newsletter) along with live Razorpay pre-booking payment confirmations.
           </p>
         </div>
 
@@ -944,7 +944,7 @@ const ContactSubmissions: React.FC<ContactSubmissionsProps> = ({ currentUser }) 
                         No matching client inquiries found
                       </p>
                       <p className="text-[12px] text-[var(--apple-text-secondary)]">
-                        Form submissions and Stripe payment confirmations from devinquire.com appear here automatically.
+                        Form submissions and Razorpay payment confirmations from devinquire.com appear here automatically.
                       </p>
                     </div>
                   </td>
@@ -1058,7 +1058,7 @@ const ContactSubmissions: React.FC<ContactSubmissionsProps> = ({ currentUser }) 
                                 ? ` • Paid ${new Date(selectedSubmission.paid_at).toLocaleString()}`
                                 : ''
                             }`
-                          : 'Pre-booking status from devinquire.com Stripe Checkout (or confirm manually below).'}
+                          : 'Pre-booking status from devinquire.com Razorpay Checkout (or confirm manually below).'}
                       </p>
                     </div>
                   </div>
@@ -1154,7 +1154,7 @@ const ContactSubmissions: React.FC<ContactSubmissionsProps> = ({ currentUser }) 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between">
                       <label className="text-[11px] font-medium text-[var(--apple-text-secondary)]">
-                        Stripe / Txn Ref ID
+                        Razorpay / Txn Ref ID
                       </label>
                       {paymentEdit.payment_reference && (
                         <button

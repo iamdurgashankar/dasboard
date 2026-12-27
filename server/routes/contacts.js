@@ -97,7 +97,7 @@ router.post(testSmtpPaths, requireMutatingAdmin, async (req, res) => {
                 `Recipient Mailbox: ${settings.recipient}`,
                 `Timestamp: ${new Date().toISOString()}`,
                 '',
-                'All live form submissions from https://devinquire.com (Contact, Services, Product Demo, Newsletter, and Stripe Pre-Bookings) now deliver directly to this mailbox.'
+                'All live form submissions from https://devinquire.com (Contact, Services, Product Demo, Newsletter, and Razorpay Pre-Bookings) now deliver directly to this mailbox.'
             ].join('\n')
         });
 
@@ -209,7 +209,7 @@ router.get(listPaths, requireAuth, async (req, res) => {
 
                 for (const pRow of payRows) {
                     if (!pRow || !pRow.customer_email) continue;
-                    const ref = pRow.stripe_payment_intent_id || pRow.stripe_session_id || '';
+                    const ref = pRow.razorpay_payment_id || pRow.razorpay_order_id || pRow.stripe_payment_intent_id || pRow.stripe_session_id || '';
                     const amtRupees = Math.round((Number(pRow.amount) || 0) / 100);
                     const pStatus = String(pRow.payment_status || 'pending').toLowerCase();
                     const pEmail = String(pRow.customer_email).trim().toLowerCase();
@@ -270,7 +270,7 @@ router.get(listPaths, requireAuth, async (req, res) => {
                                     company: pRow.company || '',
                                     phone: pRow.customer_phone || '',
                                     service: pRow.service_name || planLabel,
-                                    form_source: 'Stripe Pre-Booking',
+                                    form_source: 'Razorpay Pre-Booking',
                                     payment_status: pStatus,
                                     payment_plan: pRow.plan_type || 'consultation',
                                     payment_amount: amtRupees,
@@ -294,7 +294,7 @@ router.get(listPaths, requireAuth, async (req, res) => {
                                         pRow.company || '',
                                         pRow.customer_phone || '',
                                         pRow.service_name || planLabel,
-                                        'Stripe Pre-Booking',
+                                        'Razorpay Pre-Booking',
                                         pStatus,
                                         pRow.plan_type || 'consultation',
                                         amtRupees,
@@ -659,7 +659,7 @@ router.post(deletePaths, requireMutatingAuth, async (req, res) => {
             if (target.payment_reference) {
                 await db
                     .query(
-                        'DELETE FROM payments WHERE stripe_session_id = $1 OR stripe_payment_intent_id = $2',
+                        'DELETE FROM payments WHERE razorpay_order_id = $1 OR razorpay_payment_id = $2 OR stripe_session_id = $1 OR stripe_payment_intent_id = $2',
                         [target.payment_reference, target.payment_reference]
                     )
                     .catch(() => {});

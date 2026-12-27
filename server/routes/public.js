@@ -522,7 +522,7 @@ router.post(contactIntakePaths, async (req, res) => {
     }
 });
 
-// Public Payment Confirmation / Status Reconciliation API (Called by devinquire.com PaymentStatus & Stripe Webhook)
+// Public Payment Confirmation / Status Reconciliation API (Called by devinquire.com PaymentStatus & Razorpay Webhook)
 router.post(paymentConfirmPaths, async (req, res) => {
     const body = req.body || {};
     const {
@@ -634,7 +634,7 @@ router.post(paymentConfirmPaths, async (req, res) => {
                     company: company || match.company || '',
                     service: service || match.service || '',
                     timeline: timeline || match.timeline || '',
-                    form_source: form_source || match.form_source || 'Stripe Pre-Booking',
+                    form_source: form_source || match.form_source || 'Razorpay Pre-Booking',
                     payment_status: 'paid',
                     payment_plan: normalizePlanLabel(payment_plan, service || match.service),
                     payment_amount: resolvedAmount,
@@ -653,13 +653,13 @@ router.post(paymentConfirmPaths, async (req, res) => {
             });
         }
 
-        // If no matching inquiry existed yet (e.g. direct Stripe Payment Link), create a new confirmed inquiry
+        // If no matching inquiry existed yet (e.g. direct Razorpay Payment Link), create a new confirmed inquiry
         if (!cleanEmail && !payment_reference) {
             return sendJsonResponse(res, "error", "Email, inquiry_id, or payment_reference is required.", null, 400);
         }
 
-        const fallbackName = String(name || 'Stripe Client').trim();
-        const fallbackEmail = cleanEmail || 'stripe-client@devinquire.com';
+        const fallbackName = String(name || 'Razorpay Client').trim();
+        const fallbackEmail = cleanEmail || 'razorpay-client@devinquire.com';
         const planTitle = normalizePlanLabel(payment_plan, service);
         const createdSubject =
             resolvedStatus === 'paid'
@@ -677,7 +677,7 @@ router.post(paymentConfirmPaths, async (req, res) => {
                 email: fallbackEmail,
                 subject: createdSubject,
                 message: createdMsg,
-                form_source: form_source || 'Stripe Pre-Booking'
+                form_source: form_source || 'Razorpay Pre-Booking'
             },
             null
         );
@@ -695,7 +695,7 @@ router.post(paymentConfirmPaths, async (req, res) => {
                     phone: phone || '',
                     service: service || planTitle,
                     timeline: timeline || '',
-                    form_source: form_source || 'Stripe Pre-Booking',
+                    form_source: form_source || 'Razorpay Pre-Booking',
                     payment_status: resolvedStatus,
                     payment_plan: payment_plan || 'consultation',
                     payment_amount: resolvedAmount,
@@ -722,7 +722,7 @@ router.post(paymentConfirmPaths, async (req, res) => {
                         phone || '',
                         service || planTitle,
                         timeline || '',
-                        form_source || 'Stripe Pre-Booking',
+                        form_source || 'Razorpay Pre-Booking',
                         resolvedStatus,
                         payment_plan || 'consultation',
                         resolvedAmount,
@@ -754,7 +754,7 @@ router.post(paymentConfirmPaths, async (req, res) => {
                 company: company || '',
                 service: service || planTitle,
                 timeline: timeline || '',
-                form_source: form_source || 'Stripe Pre-Booking',
+                form_source: form_source || 'Razorpay Pre-Booking',
                 payment_status: 'paid',
                 payment_plan: planTitle,
                 payment_amount: resolvedAmount,
