@@ -18,6 +18,9 @@ interface InquiryConfig {
   defaultPriority: 'Low' | 'Medium' | 'High';
   webhookIntakeEnabled: boolean;
   slaHours: number;
+  razorpayKeyId?: string;
+  razorpayKeySecret?: string;
+  razorpayConfigured?: boolean;
 }
 
 const DEFAULT_CONFIG: InquiryConfig = {
@@ -37,6 +40,9 @@ const DEFAULT_CONFIG: InquiryConfig = {
   defaultPriority: 'Medium',
   webhookIntakeEnabled: true,
   slaHours: 24,
+  razorpayKeyId: '',
+  razorpayKeySecret: '',
+  razorpayConfigured: false,
 };
 
 const TIMELINE_LABELS: Record<string, string> = {
@@ -1817,6 +1823,58 @@ const ContactSubmissions: React.FC<ContactSubmissionsProps> = ({ currentUser }) 
                     <span>{smtpTestStatus.text}</span>
                   </div>
                 )}
+              </div>
+
+              {/* Razorpay Payment Gateway Configuration */}
+              <div className="apple-subcard p-4 rounded-[14px] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[13px] font-semibold text-[var(--apple-text-primary)]">
+                      Razorpay Payment Gateway (₹399 Consultation &amp; ₹99 Service Pass)
+                    </p>
+                    <p className="text-[11px] text-[var(--apple-text-secondary)]">
+                      {config.razorpayConfigured
+                        ? `Active: Razorpay Checkout (${config.razorpayKeyId || 'Configured'})`
+                        : 'Enter your Razorpay Key ID & Secret to enable live checkout on devinquire.com'}
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-semibold ${
+                      config.razorpayConfigured
+                        ? 'bg-[#28CD41]/12 text-[#248A3D] dark:text-[#30D158]'
+                        : 'bg-[#FF9500]/15 text-[#FF9500]'
+                    }`}
+                  >
+                    {config.razorpayConfigured ? 'Razorpay Ready' : 'Keys Needed'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[var(--apple-text-secondary)]">
+                      Razorpay Key ID (rzp_live_... or rzp_test_...)
+                    </label>
+                    <input
+                      type="text"
+                      value={config.razorpayKeyId || ''}
+                      onChange={(e) => setConfig({ ...config, razorpayKeyId: e.target.value })}
+                      placeholder="rzp_live_..."
+                      className="w-full apple-input px-3 py-1.5 text-[12px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-[var(--apple-text-secondary)]">
+                      Razorpay Key Secret
+                    </label>
+                    <input
+                      type="password"
+                      value={config.razorpayKeySecret || ''}
+                      onChange={(e) => setConfig({ ...config, razorpayKeySecret: e.target.value })}
+                      placeholder="Enter Razorpay Key Secret"
+                      className="w-full apple-input px-3 py-1.5 text-[12px]"
+                    />
+                  </div>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

@@ -38,7 +38,15 @@ router.get(configPaths, requireAuth, async (req, res) => {
                 slaHours: config.slaHours || 24
             });
         }
-        return sendJsonResponse(res, "success", "Inquiry configuration retrieved.", config);
+        const rzpCfg = db.getSettings('razorpay_config') || {};
+        const rzpKeyId = String(rzpCfg.keyId || process.env.RAZORPAY_KEY_ID || '').trim();
+        const rzpHasSecret = Boolean(String(rzpCfg.keySecret || process.env.RAZORPAY_KEY_SECRET || '').trim());
+        return sendJsonResponse(res, "success", "Inquiry configuration retrieved.", {
+            ...config,
+            razorpayKeyId: rzpKeyId,
+            razorpayKeySecret: rzpHasSecret ? '********' : '',
+            razorpayConfigured: Boolean(rzpKeyId && rzpHasSecret),
+        });
     } catch (err) {
         console.error("Contact Config Get Error:", err);
         return sendJsonResponse(res, "error", "Failed to load inquiry configuration.", null, 500);
@@ -48,8 +56,33 @@ router.get(configPaths, requireAuth, async (req, res) => {
 // Update Client Inquiry Configuration (Admin Only)
 router.post(configPaths, requireMutatingAdmin, async (req, res) => {
     try {
-        const updated = await db.updateSettingsAsync('contacts_config', req.body || {});
-        return sendJsonResponse(res, "success", "Inquiry configuration saved.", updated);
+        const payload = { ...(req.body || {}) };
+        const { razorpayKeyId, razorpayKeySecret, razorpayConfigured, ...contactPatch } = payload;
+
+        if (razorpayKeyId !== undefined || razorpayKeySecret !== undefined) {
+            const prevRzp = db.getSettings('razorpay_config') || {};
+            const nextKeyId =
+                razorpayKeyId !== undefined ? String(razorpayKeyId).trim() : (prevRzp.keyId || '');
+            const nextKeySecret =
+                razorpayKeySecret !== undefined && razorpayKeySecret !== '********' && String(razorpayKeySecret).trim() !== ''
+                    ? String(razorpayKeySecret).trim()
+                    : (prevRzp.keySecret || '');
+            await db.updateSettingsAsync('razorpay_config', {
+                keyId: nextKeyId,
+                keySecret: nextKeySecret,
+            });
+        }
+
+        const updated = await db.updateSettingsAsync('contacts_config', contactPatch);
+        const savedRzp = db.getSettings('razorpay_config') || {};
+        const effectiveKeyId = String(savedRzp.keyId || process.env.RAZORPAY_KEY_ID || '').trim();
+        const effectiveHasSecret = Boolean(String(savedRzp.keySecret || process.env.RAZORPAY_KEY_SECRET || '').trim());
+        return sendJsonResponse(res, "success", "Inquiry configuration saved.", {
+            ...updated,
+            razorpayKeyId: effectiveKeyId,
+            razorpayKeySecret: effectiveHasSecret ? '********' : '',
+            razorpayConfigured: Boolean(effectiveKeyId && effectiveHasSecret),
+        });
     } catch (err) {
         console.error("Contact Config Save Error:", err);
         return sendJsonResponse(res, "error", "Failed to save inquiry configuration.", null, 500);
